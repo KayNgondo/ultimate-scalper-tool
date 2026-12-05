@@ -152,8 +152,123 @@ type TradeRow = {
   extId?: string; // deal_ticket or order_ticket for dedupe
 };
 
-// tiny localStorage hook (unique key names to avoid collision)
+type AccountCurrency = "USD" | "ZAR";
+
+const JournalAccountContext = React.createContext({
+  account: "",
+  currencyCode: "USD" as AccountCurrency,
+  currencyFor: (_account: string): AccountCurrency => "USD",
+  storageKey: (key: string) => key,
+  save: (_account: string, _currencyCode: AccountCurrency) => {},
+});
+
+function readJournalAccount() {
+  try {
+    const saved = localStorage.getItem("ust:autoAccount");
+    const account = saved ? JSON.parse(saved) : DEFAULT_ACCOUNT;
+    return typeof account === "string" ? account.trim() : DEFAULT_ACCOUNT;
+  } catch {
+    return DEFAULT_ACCOUNT;
+  }
+}
+
+function JournalWorkspace() {
+  const [activeTab, setActiveTab] = useState("dashboard");
+  const [settings, setSettings] = useState(() => {
+    const account = readJournalAccount();
+    const defaults = { account, legacyAccount: account, currencies: {} as Record<string, AccountCurrency> };
+    try {
+      const raw = localStorage.getItem("ust:journalAccountSetup");
+      return raw ? { ...defaults, ...JSON.parse(raw) } as typeof defaults : defaults;
+    } catch {
+      return defaults;
+    }
+  });
+
+  function save(account: string, currencyCode: AccountCurrency) {
+    const next = {
+      account,
+      legacyAccount: settings.legacyAccount || account,
+      currencies: { ...settings.currencies, [account]: currencyCode },
+    };
+    localStorage.setItem("ust:journalAccountSetup", JSON.stringify(next));
+    setSettings(next);
+  }
+
+  const storageKey = useCallback(
+    (key: string) => settings.account === settings.legacyAccount
+      ? key
+      : `ust:account:${encodeURIComponent(settings.account)}:${key}`,
+    [settings.account, settings.legacyAccount],
+  );
+  const currencyFor = (account: string): AccountCurrency =>
+    settings.currencies[account] === "ZAR" ? "ZAR" : "USD";
+  const currencyCode = currencyFor(settings.account);
+
+  return (
+    <JournalAccountContext.Provider value={{ account: settings.account, currencyCode, currencyFor, storageKey, save }}>
+      <PageInner key={settings.account} activeTab={activeTab} setActiveTab={setActiveTab} />
+    </JournalAccountContext.Provider>
+  );
+}
+
+function JournalAccountSetup() {
+  const { account, currencyCode, currencyFor, save } = useContext(JournalAccountContext);
+  const [accountDraft, setAccountDraft] = useState(account);
+  const [currencyDraft, setCurrencyDraft] = useState(currencyCode);
+  const [status, setStatus] = useState("");
+
+  return (
+    <form
+      className="mb-4 grid gap-3 rounded-xl border border-slate-700 p-4 sm:grid-cols-[1fr_1fr_auto] sm:items-end"
+      onSubmit={(event) => {
+        event.preventDefault();
+        const next = accountDraft.trim();
+        if (!next) return;
+        try {
+          save(next, currencyDraft);
+          setStatus("Account settings saved.");
+        } catch {
+          setStatus("Could not save account settings in this browser.");
+        }
+      }}
+    >
+      <div>
+        <Label htmlFor="ust-journal-account">Account #</Label>
+        <Input id="ust-journal-account" value={accountDraft} required
+          onChange={(event) => {
+            const next = event.target.value;
+            if (next.trim() !== accountDraft.trim()) {
+              setCurrencyDraft(currencyFor(next.trim()));
+            }
+            setAccountDraft(next);
+            setStatus("");
+          }} />
+      </div>
+      <div>
+        <Label htmlFor="ust-journal-currency">Account currency</Label>
+        <select id="ust-journal-currency" value={currencyDraft}
+          className="block h-10 w-full rounded-md border border-slate-700 bg-slate-950 px-3 text-sm"
+          onChange={(event) => {
+            setCurrencyDraft(event.target.value === "ZAR" ? "ZAR" : "USD");
+            setStatus("");
+          }}>
+          <option value="USD">USD — US Dollar</option>
+          <option value="ZAR">ZAR — South African Rand</option>
+        </select>
+      </div>
+      <Button type="submit" disabled={!accountDraft.trim()}>Save account setup</Button>
+      <p className="text-xs text-slate-400 sm:col-span-3">
+        Active account: {account || "Not set"} · {currencyCode}. Select the broker account currency.
+      </p>
+      {status && <p role="status" className="text-sm sm:col-span-3">{status}</p>}
+    </form>
+  );
+}
+
+// Account-specific localStorage state.
 function useLS<T>(key: string, initial: T) {
+  key = useContext(JournalAccountContext).storageKey(key);
   const [v, setV] = React.useState<T>(() => {
     try {
       const raw = localStorage.getItem(key);
@@ -328,7 +443,7 @@ type SheetItem = {
 type PlanningCost = { id: string; name: string; amount: number };
 
 function parseAmountFromText(text: string) {
-  const cleaned = String(text || '').replace(/,/g, ' ');
+  const cleaned = String(text || '').replace(/(\d)[,\u00a0\u202f](?=\d{3}(?:\D|$))/g, '$1').replace(/,/g, ' ');
   const matches = cleaned.match(/-?\d+(?:\.\d+)?/g) || [];
   const nums = matches.map(Number).filter((n) => Number.isFinite(n) && Math.abs(n) > 0);
   if (!nums.length) return 0;
@@ -947,10 +1062,7 @@ function dedupeTrades(rows: TradeRow[]) {
 
 function useSheetsImporter(addTradesBulk: (rows: TradeRow[]) => void) {
   const [enabled, setEnabled] = useLS<boolean>("ust:autoEnabled", true);
-  const [account, setAccount] = useLS<string>(
-    "ust:autoAccount",
-    DEFAULT_ACCOUNT || "",
-  );
+  const { account, storageKey } = useContext(JournalAccountContext);
   const [since, setSince] = useLS<string>("ust:autoSince", "");
   const [lastSync, setLastSync] = useLS<number>("ust:lastSync", 0);
   const [seen, setSeen] = useLS<string[]>("ust:seenExtIds", []);
@@ -989,7 +1101,7 @@ function useSheetsImporter(addTradesBulk: (rows: TradeRow[]) => void) {
       const items: SheetItem[] = data.items || [];
       const rows = normalizeToTradeRows(items);
 
-      const existingRaw = localStorage.getItem("ust-trades");
+      const existingRaw = localStorage.getItem(storageKey("ust-trades"));
       const existing: TradeRow[] = existingRaw ? JSON.parse(existingRaw) : [];
       const existingKeys = new Set(existing.map(tradeUniqueKey));
       const seenKeys = new Set(seen);
@@ -1033,6 +1145,7 @@ function useSheetsImporter(addTradesBulk: (rows: TradeRow[]) => void) {
   }, [
     enabled,
     account,
+    storageKey,
     since,
     seen,
     addTradesBulk,
@@ -1054,7 +1167,6 @@ function useSheetsImporter(addTradesBulk: (rows: TradeRow[]) => void) {
     enabled,
     setEnabled,
     account,
-    setAccount,
     since,
     setSince,
     lastSync,
@@ -1278,6 +1390,7 @@ function buildSessionSummary(input: {
 }
 
 function useLocalStorage<T>(key: string, defaultValue: T) {
+  key = useContext(JournalAccountContext).storageKey(key);
   const [state, setState] = useState<T>(() => {
     if (typeof window === "undefined") return defaultValue;
     try {
@@ -1297,6 +1410,18 @@ function useLocalStorage<T>(key: string, defaultValue: T) {
 
 const currency = (n: number) =>
   n.toLocaleString(undefined, { style: "currency", currency: "USD" });
+
+const randMoney = new Intl.NumberFormat("en-US", {
+  style: "currency",
+  currency: "ZAR",
+  currencyDisplay: "narrowSymbol",
+});
+
+function useJournalMoney() {
+  return useContext(JournalAccountContext).currencyCode === "ZAR"
+    ? randMoney.format
+    : currency;
+}
 
 const fmt = (n: number) => (isFinite(n) ? n.toFixed(2) : "0.00");
 
@@ -1414,7 +1539,7 @@ function PageClientWrapper() {
     <ToastProvider>
       <AuthGate>
         <div className="min-h-screen bg-slate-950 text-slate-100">
-          <PageInner />
+          <JournalWorkspace />
         </div>
       </AuthGate>
     </ToastProvider>
@@ -1424,10 +1549,14 @@ function PageClientWrapper() {
 /* =========================================================================
    Main page content
 ============================================================================ */
-function PageInner() {
+function PageInner({ activeTab, setActiveTab }: {
+  activeTab: string;
+  setActiveTab: (tab: string) => void;
+}) {
+  const { currencyCode, storageKey } = useContext(JournalAccountContext);
+  const journalMoney = useJournalMoney();
   const { user } = useSupabaseUser();
   const { push } = useToast();
-  const [activeTab, setActiveTab] = useState<string>("dashboard");
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
   // UST is now permanently dark mode for a consistent premium trading console.
@@ -2868,10 +2997,10 @@ function PageInner() {
       setLocked(true);
       push({
         title: "Trading locked for today",
-        desc: `Daily max loss (${currency(maxLoss)}) reached.`,
+        desc: `Daily max loss (${journalMoney(maxLoss)}) reached.`,
       });
     }
-  }, [todayTradePnl, maxLoss, lockOnHit, locked, setLocked, push]);
+  }, [todayTradePnl, maxLoss, lockOnHit, locked, setLocked, push, journalMoney]);
 
   // Auto-unlock at local midnight
   useEffect(() => {
@@ -3026,7 +3155,7 @@ function PageInner() {
       if (blocked > 0) {
         try {
           localStorage.setItem(
-            "ust:lastDuplicateBlocked",
+            storageKey("ust:lastDuplicateBlocked"),
             JSON.stringify(blocked),
           );
         } catch {}
@@ -3044,7 +3173,7 @@ function PageInner() {
 
     try {
       localStorage.setItem(
-        "ust:lastDuplicateBlocked",
+        storageKey("ust:lastDuplicateBlocked"),
         JSON.stringify(result.removed),
       );
     } catch {}
@@ -3063,11 +3192,11 @@ function PageInner() {
   function newSessionId() {
     const ts = String(Date.now());
     setSessionId(ts);
-    const raw = localStorage.getItem("ust-session-history");
+    const raw = localStorage.getItem(storageKey("ust-session-history"));
     const hist: string[] = raw ? JSON.parse(raw) : [];
     if (!hist.includes(ts)) {
       hist.push(ts);
-      localStorage.setItem("ust-session-history", JSON.stringify(hist));
+      localStorage.setItem(storageKey("ust-session-history"), JSON.stringify(hist));
     }
     return ts;
   }
@@ -4800,24 +4929,24 @@ function PageInner() {
               <TopStatusMetric
                 icon="wallet"
                 label="Account Equity"
-                value={currency(equity)}
+                value={journalMoney(equity)}
               />
               <TopStatusMetric
                 icon="trend"
                 label="Today’s PnL"
-                value={`${todayTradePnl >= 0 ? "+" : ""}${currency(Number(todayTradePnl.toFixed(2)))}`}
+                value={`${todayTradePnl >= 0 ? "+" : ""}${journalMoney(Number(todayTradePnl.toFixed(2)))}`}
                 tone={todayTradePnl >= 0 ? "positive" : "negative"}
               />
               <TopStatusMetric
                 icon="growth"
                 label="Weekly PnL"
-                value={`${weeklyProgress >= 0 ? "+" : ""}${currency(Number(weeklyProgress.toFixed(2)))}`}
+                value={`${weeklyProgress >= 0 ? "+" : ""}${journalMoney(Number(weeklyProgress.toFixed(2)))}`}
                 tone={weeklyProgress >= 0 ? "positive" : "negative"}
               />
               <TopStatusMetric
                 icon="activity"
                 label="Monthly PnL"
-                value={`${monthlyProgress >= 0 ? "+" : ""}${currency(Number(monthlyProgress.toFixed(2)))}`}
+                value={`${monthlyProgress >= 0 ? "+" : ""}${journalMoney(Number(monthlyProgress.toFixed(2)))}`}
                 tone={monthlyProgress >= 0 ? "positive" : "negative"}
               />
             </div>
@@ -4828,7 +4957,7 @@ function PageInner() {
                   <DashCard
                     title="Account Growth"
                     value={`${allTimeGrowthPct >= 0 ? "+" : ""}${fmt(allTimeGrowthPct)}%`}
-                    hint={`Trading PnL: ${currency(totalTradePnlAllTime)}`}
+                    hint={`Trading PnL: ${journalMoney(totalTradePnlAllTime)}`}
                     tone={allTimeGrowthPct >= 0 ? "positive" : "negative"}
                     featured
                     icon="growth"
@@ -4836,7 +4965,7 @@ function PageInner() {
                   />
                   <DashCard
                     title="Realised PnL"
-                    value={currency(totalTradePnlAllTime)}
+                    value={journalMoney(totalTradePnlAllTime)}
                     hint={`All journal trades: ${closed}`}
                     tone={
                       totalTradePnlAllTime > 0
@@ -4980,7 +5109,7 @@ function PageInner() {
                                 className={`text-sm font-black ${Number(t.pnl || 0) >= 0 ? "text-emerald-300" : "text-rose-300"}`}
                               >
                                 {Number(t.pnl || 0) >= 0 ? "+" : ""}
-                                {currency(Number(t.pnl || 0))}
+                                {journalMoney(Number(t.pnl || 0))}
                               </div>
                               <div className="text-xs text-slate-400">
                                 {Number(t.pnl || 0) >= 0
@@ -5043,12 +5172,12 @@ function PageInner() {
           <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-5">
             <DashCard
               title="Starting Capital"
-              value={currency(startBalance)}
+              value={journalMoney(startBalance)}
               icon="wallet"
             />
             <DashCard
               title="All-time Trade PnL"
-              value={`${totalTradePnlAllTime >= 0 ? "+" : ""}${currency(Number(totalTradePnlAllTime.toFixed(2)))}`}
+              value={`${totalTradePnlAllTime >= 0 ? "+" : ""}${journalMoney(Number(totalTradePnlAllTime.toFixed(2)))}`}
               tone={
                 totalTradePnlAllTime > 0
                   ? "positive"
@@ -5060,28 +5189,28 @@ function PageInner() {
             />
             <DashCard
               title="Total Deposited"
-              value={`+${currency(Number(totalDepositedAllTime.toFixed(2)))}`}
+              value={`+${journalMoney(Number(totalDepositedAllTime.toFixed(2)))}`}
               hint="All time"
               tone={totalDepositedAllTime > 0 ? "positive" : "neutral"}
               icon="growth"
             />
             <DashCard
               title="Total Withdrawn"
-              value={`-${currency(Number(totalWithdrawnAllTime.toFixed(2)))}`}
+              value={`-${journalMoney(Number(totalWithdrawnAllTime.toFixed(2)))}`}
               hint="All time"
               tone={totalWithdrawnAllTime > 0 ? "negative" : "neutral"}
               icon="down"
             />
             <DashCard
               title="Monthly Deposits"
-              value={`+${currency(Number(monthlyDeposited.toFixed(2)))}`}
+              value={`+${journalMoney(Number(monthlyDeposited.toFixed(2)))}`}
               hint="Current month"
               tone={monthlyDeposited > 0 ? "positive" : "neutral"}
               icon="calendar"
             />
             <DashCard
               title="Monthly Withdrawals"
-              value={`-${currency(Number(monthlyWithdrawn.toFixed(2)))}`}
+              value={`-${journalMoney(Number(monthlyWithdrawn.toFixed(2)))}`}
               hint="Current month"
               tone={monthlyWithdrawn > 0 ? "negative" : "neutral"}
               icon="calendar"
@@ -5115,7 +5244,7 @@ function PageInner() {
                 <div className="space-y-2">
                   <MetricRow
                     label="Best Day"
-                    value={currency(
+                    value={journalMoney(
                       Number(performanceSummary.bestDay.toFixed(2)),
                     )}
                     tone="positive"
@@ -5123,7 +5252,7 @@ function PageInner() {
                   />
                   <MetricRow
                     label="Worst Day"
-                    value={currency(
+                    value={journalMoney(
                       Number(performanceSummary.worstDay.toFixed(2)),
                     )}
                     tone="negative"
@@ -5131,7 +5260,7 @@ function PageInner() {
                   />
                   <MetricRow
                     label="Average Daily PnL"
-                    value={currency(
+                    value={journalMoney(
                       Number(performanceSummary.averageDailyPnl.toFixed(2)),
                     )}
                     tone={
@@ -5163,7 +5292,7 @@ function PageInner() {
                 </div>
                 <div className="mb-3 flex items-center justify-between text-sm text-slate-300">
                   <span>Daily Target</span>
-                  <span>{currency(dashboardDailyTarget)}</span>
+                  <span>{journalMoney(dashboardDailyTarget)}</span>
                 </div>
                 <div className="text-3xl font-black text-[#F6C945]">
                   {dashboardDailyTarget > 0
@@ -5182,9 +5311,9 @@ function PageInner() {
                   />
                 </div>
                 <div className="mt-2 flex justify-between text-xs text-slate-400">
-                  <span>{currency(Math.max(0, pnl))} achieved</span>
+                  <span>{journalMoney(Math.max(0, pnl))} achieved</span>
                   <span>
-                    {currency(Math.max(0, dashboardDailyTarget - Math.max(0, pnl)))}{" "}
+                    {journalMoney(Math.max(0, dashboardDailyTarget - Math.max(0, pnl)))}{" "}
                     remaining
                   </span>
                 </div>
@@ -5230,14 +5359,14 @@ function PageInner() {
                   />
                   <MiniStat
                     label="Best Trade"
-                    value={currency(
+                    value={journalMoney(
                       Math.max(...sessionTrades.map((t) => t.pnl || 0), 0),
                     )}
                     tone="positive"
                   />
                   <MiniStat
                     label="Worst Trade"
-                    value={currency(
+                    value={journalMoney(
                       Math.min(...sessionTrades.map((t) => t.pnl || 0), 0),
                     )}
                     tone="negative"
@@ -5299,7 +5428,7 @@ function PageInner() {
                 </div>
                 <div className="grid md:grid-cols-3 gap-3 items-end">
                   <div className="md:col-span-1">
-                    <Label>Daily Max Loss (USD)</Label>
+                    <Label>Daily Max Loss ({currencyCode})</Label>
                     <Input
                       type="number"
                       value={maxLoss}
@@ -5328,7 +5457,7 @@ function PageInner() {
                     >
                       <strong>
                         {todayTradePnl >= 0 ? "+" : ""}
-                        {currency(Number(todayTradePnl.toFixed(2)))}
+                        {journalMoney(Number(todayTradePnl.toFixed(2)))}
                       </strong>
                     </div>
                   </div>
@@ -5376,7 +5505,7 @@ function PageInner() {
                 <h4 className="text-lg font-semibold text-white">Goals</h4>
                 <div className="grid md:grid-cols-2 gap-3">
                   <div>
-                    <Label>Weekly Target (USD)</Label>
+                    <Label>Weekly Target ({currencyCode})</Label>
                     <Input
                       type="number"
                       value={weeklyTarget}
@@ -5386,7 +5515,7 @@ function PageInner() {
                     />
                   </div>
                   <div>
-                    <Label>Monthly Target (USD)</Label>
+                    <Label>Monthly Target ({currencyCode})</Label>
                     <Input
                       type="number"
                       value={monthlyTarget}
@@ -5421,79 +5550,103 @@ function PageInner() {
         {/* RISK & SIZING — DERIV */}
         <TabsContent value="risk-deriv" className="space-y-4">
           <RiskCalculatorSelector active={activeTab} setActive={setActiveTab} />
-          <CapitalAndRiskSummary
-            equity={equity}
-            riskAmount={riskAmount}
-            riskPct={riskPct}
-          />
+          {currencyCode === "USD" ? (
+            <>
+              <CapitalAndRiskSummary
+                equity={equity}
+                riskAmount={riskAmount}
+                riskPct={riskPct}
+              />
 
-          <Card>
-            <CardContent className="p-4 space-y-3">
-              <h4 className="text-lg font-semibold">
-                Per-Market Lot Size (Deriv)
-              </h4>
-              <p className="text-sm text-slate-300">
-                Enter risk pips for each Deriv market. Risk amount uses current
-                equity × risk%.
-              </p>
-              <div className="space-y-3">
-                {MARKET_OPTIONS.filter((m) => m !== "Withdrawals" && m !== "Deposits").map(
-                  (mkt) => (
-                    <MarketSizerRowDeriv
-                      key={mkt}
-                      market={mkt}
-                      riskAmount={riskAmount}
-                    />
-                  ),
-                )}
-              </div>
-            </CardContent>
-          </Card>
+              <Card>
+                <CardContent className="p-4 space-y-3">
+                  <h4 className="text-lg font-semibold">
+                    Per-Market Lot Size (Deriv)
+                  </h4>
+                  <p className="text-sm text-slate-300">
+                    Enter risk pips for each Deriv market. Risk amount uses current
+                    equity × risk%.
+                  </p>
+                  <div className="space-y-3">
+                    {MARKET_OPTIONS.filter((m) => m !== "Withdrawals" && m !== "Deposits").map(
+                      (mkt) => (
+                        <MarketSizerRowDeriv
+                          key={mkt}
+                          market={mkt}
+                          riskAmount={riskAmount}
+                        />
+                      ),
+                    )}
+                  </div>
+                </CardContent>
+              </Card>
+            </>
+          ) : (
+            <p className="rounded-xl border border-slate-700 p-4 text-sm">
+              These lot-size calculators use USD pip values. Select a USD account to use them.
+            </p>
+          )}
         </TabsContent>
 
         {/* RISK & SIZING — FX (5 pairs) */}
         <TabsContent value="risk-fx" className="space-y-4">
           <RiskCalculatorSelector active={activeTab} setActive={setActiveTab} />
-          <CapitalAndRiskSummary
-            equity={equity}
-            riskAmount={riskAmount}
-            riskPct={riskPct}
-          />
+          {currencyCode === "USD" ? (
+            <>
+              <CapitalAndRiskSummary
+                equity={equity}
+                riskAmount={riskAmount}
+                riskPct={riskPct}
+              />
 
-          <RiskSizerUniversalPanel
-            title="FX Pairs (edit symbols if you like)"
-            storagePrefix="ust-fx"
-            rows={[
-              { id: "1", defaultSymbol: "EURUSD", defaultPipValue: 10 },
-              { id: "2", defaultSymbol: "GBPUSD", defaultPipValue: 10 },
-              { id: "3", defaultSymbol: "USDJPY", defaultPipValue: 9.1 }, // ~ $9.1/pip per lot around 110; user can change
-              { id: "4", defaultSymbol: "AUDUSD", defaultPipValue: 10 },
-              { id: "5", defaultSymbol: "USDCAD", defaultPipValue: 10 },
-            ]}
-            riskAmount={riskAmount}
-          />
+              <RiskSizerUniversalPanel
+                title="FX Pairs (edit symbols if you like)"
+                storagePrefix="ust-fx"
+                rows={[
+                  { id: "1", defaultSymbol: "EURUSD", defaultPipValue: 10 },
+                  { id: "2", defaultSymbol: "GBPUSD", defaultPipValue: 10 },
+                  { id: "3", defaultSymbol: "USDJPY", defaultPipValue: 9.1 }, // ~ $9.1/pip per lot around 110; user can change
+                  { id: "4", defaultSymbol: "AUDUSD", defaultPipValue: 10 },
+                  { id: "5", defaultSymbol: "USDCAD", defaultPipValue: 10 },
+                ]}
+                riskAmount={riskAmount}
+              />
+            </>
+          ) : (
+            <p className="rounded-xl border border-slate-700 p-4 text-sm">
+              These lot-size calculators use USD pip values. Select a USD account to use them.
+            </p>
+          )}
         </TabsContent>
 
         {/* RISK & SIZING — XAU/NAS/US30/BTC */}
         <TabsContent value="risk-majors" className="space-y-4">
           <RiskCalculatorSelector active={activeTab} setActive={setActiveTab} />
-          <CapitalAndRiskSummary
-            equity={equity}
-            riskAmount={riskAmount}
-            riskPct={riskPct}
-          />
+          {currencyCode === "USD" ? (
+            <>
+              <CapitalAndRiskSummary
+                equity={equity}
+                riskAmount={riskAmount}
+                riskPct={riskPct}
+              />
 
-          <RiskSizerUniversalPanel
-            title="XAU / Indices / Crypto"
-            storagePrefix="ust-majors"
-            rows={[
-              { id: "xau", defaultSymbol: "XAUUSD", defaultPipValue: 1 }, // placeholder; adjust to broker spec
-              { id: "nas", defaultSymbol: "US Tech 100", defaultPipValue: 1 }, // placeholder
-              { id: "us30", defaultSymbol: "US30", defaultPipValue: 1 }, // placeholder
-              { id: "btc", defaultSymbol: "BTCUSD", defaultPipValue: 1 }, // placeholder
-            ]}
-            riskAmount={riskAmount}
-          />
+              <RiskSizerUniversalPanel
+                title="XAU / Indices / Crypto"
+                storagePrefix="ust-majors"
+                rows={[
+                  { id: "xau", defaultSymbol: "XAUUSD", defaultPipValue: 1 }, // placeholder; adjust to broker spec
+                  { id: "nas", defaultSymbol: "US Tech 100", defaultPipValue: 1 }, // placeholder
+                  { id: "us30", defaultSymbol: "US30", defaultPipValue: 1 }, // placeholder
+                  { id: "btc", defaultSymbol: "BTCUSD", defaultPipValue: 1 }, // placeholder
+                ]}
+                riskAmount={riskAmount}
+              />
+            </>
+          ) : (
+            <p className="rounded-xl border border-slate-700 p-4 text-sm">
+              These lot-size calculators use USD pip values. Select a USD account to use them.
+            </p>
+          )}
         </TabsContent>
 
         {/* JOURNAL */}
@@ -5506,6 +5659,7 @@ function PageInner() {
               </CardContent>
             </Card>
           )}
+          <JournalAccountSetup />
           {/* Auto-Import from Google Sheets */}
           <div className="border rounded-xl p-4 mb-4">
             <h3 className="font-semibold mb-2">
@@ -5529,7 +5683,7 @@ function PageInner() {
 
               <div className="grid md:grid-cols-12 gap-3 items-end">
                 <div className="md:col-span-4">
-                  <Label>Amount (USD)</Label>
+                  <Label>Amount ({currencyCode})</Label>
                   <Input
                     type="number"
                     step="0.01"
@@ -5596,7 +5750,7 @@ function PageInner() {
 
               <div className="grid md:grid-cols-12 gap-3 items-end">
                 <div className="md:col-span-4">
-                  <Label>Amount (USD)</Label>
+                  <Label>Amount ({currencyCode})</Label>
                   <Input
                     type="number"
                     step="0.01"
@@ -5677,7 +5831,7 @@ function PageInner() {
 
         {/* CALENDAR */}
         <TabsContent value="calendar">
-          <OldCalendar trades={tradeRows} withdrawals={withdrawalRows} deposits={depositRows} />
+          <OldCalendar startBalance={startBalance > 0 ? startBalance : 1000} trades={tradeRows} withdrawals={withdrawalRows} deposits={depositRows} />
         </TabsContent>
 
         {/* PLANNING */}
@@ -5817,13 +5971,13 @@ function PageInner() {
                     </div>
                     <div className="mt-3 grid grid-cols-2 gap-x-3 gap-y-1 text-sm">
                       <div className="text-slate-300">Monthly target remaining</div>
-                      <div className="font-medium">{currency(remainingMonthlyTarget)}</div>
+                      <div className="font-medium">{journalMoney(remainingMonthlyTarget)}</div>
                       <div className="text-slate-300">Required daily target</div>
-                      <div className="font-medium">{currency(requiredDailyTarget)}</div>
+                      <div className="font-medium">{journalMoney(requiredDailyTarget)}</div>
                       <div className="text-slate-300">Target risk needed</div>
-                      <div className="font-black text-blue-300">{targetRiskPct.toFixed(2)}% / {currency(targetRiskAmountPerTrade)}</div>
+                      <div className="font-black text-blue-300">{targetRiskPct.toFixed(2)}% / {journalMoney(targetRiskAmountPerTrade)}</div>
                       <div className="text-slate-300">UST smart risk</div>
-                      <div className="font-black text-emerald-300">{recommendedRiskPct.toFixed(2)}% / {currency(smartRiskAmount)}</div>
+                      <div className="font-black text-emerald-300">{recommendedRiskPct.toFixed(2)}% / {journalMoney(smartRiskAmount)}</div>
                     </div>
                     <div className="mt-2 text-[11px] text-slate-400">
                       Formula: remaining monthly target ÷ remaining Mon–Fri days ÷ planned trades ÷ expected R. UST then applies the giveback safety ceiling when active.
@@ -5839,24 +5993,24 @@ function PageInner() {
                         Start Capital
                       </div>
                       <div className="font-medium">
-                        {currency(startBalance)}
+                        {journalMoney(startBalance)}
                       </div>
                       <div className="text-slate-300">
                         Equity
                       </div>
-                      <div className="font-medium">{currency(equity)}</div>
+                      <div className="font-medium">{journalMoney(equity)}</div>
                       <div className="text-slate-300">
                         Profit
                       </div>
                       <div className="font-medium">
-                        {currency(Math.max(0, equity - startBalance))}
+                        {journalMoney(Math.max(0, equity - startBalance))}
                       </div>
                       <div className="text-slate-300">
                         Threshold
                       </div>
                       <div className="font-medium">
                         {thresholdPct}% (
-                        {currency((thresholdPct / 100) * startBalance)})
+                        {journalMoney((thresholdPct / 100) * startBalance)})
                       </div>
                     </div>
                   </div>
@@ -5871,11 +6025,11 @@ function PageInner() {
                           `Target: ${sessionTarget || "-"}`,
                           `Setups: ${setupsToday || "-"}`,
                           "",
-                          `Start: ${currency(startBalance)} • Equity: ${currency(equity)}`,
-                          `Profit: ${currency(Math.max(0, equity - startBalance))}`,
-                          `Profit-Only threshold: ${thresholdPct}% (${currency((thresholdPct / 100) * startBalance)})`,
-                          `Planning target remaining: ${currency(remainingMonthlyTarget)} • Daily needed: ${currency(requiredDailyTarget)}`,
-                          `UST smart risk: ${recommendedRiskPct.toFixed(2)}% (${currency(smartRiskAmount)})`,
+                          `Start: ${journalMoney(startBalance)} • Equity: ${journalMoney(equity)}`,
+                          `Profit: ${journalMoney(Math.max(0, equity - startBalance))}`,
+                          `Profit-Only threshold: ${thresholdPct}% (${journalMoney((thresholdPct / 100) * startBalance)})`,
+                          `Planning target remaining: ${journalMoney(remainingMonthlyTarget)} • Daily needed: ${journalMoney(requiredDailyTarget)}`,
+                          `UST smart risk: ${recommendedRiskPct.toFixed(2)}% (${journalMoney(smartRiskAmount)})`,
                           givebackPct
                             ? `Giveback lock (info): ${givebackPct}%`
                             : null,
@@ -5917,19 +6071,19 @@ function PageInner() {
                         Start Capital
                       </div>
                       <div className="font-medium">
-                        {currency(startBalance)}
+                        {journalMoney(startBalance)}
                       </div>
 
                       <div className="text-slate-300">
                         Equity
                       </div>
-                      <div className="font-medium">{currency(equity)}</div>
+                      <div className="font-medium">{journalMoney(equity)}</div>
 
                       <div className="text-slate-300">
                         Profit
                       </div>
                       <div className="font-medium">
-                        {currency(realizedProfit)} (
+                        {journalMoney(realizedProfit)} (
                         {formatPct(realizedProfit, startBalance)})
                       </div>
 
@@ -5944,7 +6098,7 @@ function PageInner() {
                         Max Session Loss (min of profit/4 & giveback)
                       </div>
                       <div className="font-medium">
-                        {currency(maxSessionLossGuard)}
+                        {journalMoney(maxSessionLossGuard)}
                       </div>
 
                       <div className="text-slate-300">
@@ -5952,7 +6106,7 @@ function PageInner() {
                       </div>
                       <div className="font-medium">
                         {Number.isFinite(effectiveLossCap)
-                          ? currency(effectiveLossCap)
+                          ? journalMoney(effectiveLossCap)
                           : "—"}
                       </div>
                     </div>
@@ -5967,14 +6121,14 @@ function PageInner() {
                           Giveback Lock Amount
                         </div>
                         <div className="font-medium">
-                          {currency(givebackLockAmt)}
+                          {journalMoney(givebackLockAmt)}
                         </div>
 
                         <div className="text-slate-300">
                           Per-Trade Budget (×6 losses)
                         </div>
                         <div className="font-medium">
-                          {currency(sixLossBudget)}
+                          {journalMoney(sixLossBudget)}
                         </div>
 
                         <div className="text-slate-300">
@@ -6362,6 +6516,7 @@ function MiniProgress({
   current: number;
   target: number;
 }) {
+  const journalMoney = useJournalMoney();
   const pct =
     target > 0 ? Math.max(0, Math.min(100, (current / target) * 100)) : 0;
   const tone =
@@ -6376,12 +6531,12 @@ function MiniProgress({
         <div>
           <div className="text-sm font-semibold text-white">{title}</div>
           <div className="text-xs text-slate-400">
-            Target: {target > 0 ? currency(target) : "Not set"}
+            Target: {target > 0 ? journalMoney(target) : "Not set"}
           </div>
         </div>
         <div className={`text-right text-lg font-bold ${tone}`}>
           {current >= 0 ? "+" : ""}
-          {currency(Number(current.toFixed(2)))}
+          {journalMoney(Number(current.toFixed(2)))}
         </div>
       </div>
       <div className="h-2 overflow-hidden rounded-full bg-slate-800">
@@ -6438,7 +6593,8 @@ function CapitalAndRiskCard({
   todayTradePnl?: number;
   dailyTargetFromPlan?: number;
 }) {
-  const [autoAccount] = useLS<string>("ust:autoAccount", DEFAULT_ACCOUNT || "");
+  const journalMoney = useJournalMoney();
+  const { account: autoAccount, storageKey } = useContext(JournalAccountContext);
   const [plannedTrades] = useLocalStorage<number>("ust-checklist-planned-trades-per-day", 3);
   const [plannedRewardR] = useLocalStorage<number>("ust-checklist-planned-reward-r", 2);
   const [monthlyTargetLocal] = useLocalStorage<number>("ust-monthly-target", 0);
@@ -6524,7 +6680,7 @@ function CapitalAndRiskCard({
         account: autoAccount,
         symbol: "ALL",
         allowTrading: false,
-        notes: `AUTO STOP: Daily target hit. Today PnL ${currency(Number(todayTradePnl || 0))} / target ${currency(effectiveDailyTarget)}.`,
+        notes: `AUTO STOP: Daily target hit. Today PnL ${journalMoney(Number(todayTradePnl || 0))} / target ${journalMoney(effectiveDailyTarget)}.`,
       });
       if (cancelled) return;
       if (result.ok) {
@@ -6536,7 +6692,7 @@ function CapitalAndRiskCard({
     })();
 
     return () => { cancelled = true; };
-  }, [autoStopReady, lastAutoStopDate, todayKeyForAutoStop, autoAccount, todayTradePnl, effectiveDailyTarget, setLastAutoStopDate]);
+  }, [autoStopReady, lastAutoStopDate, todayKeyForAutoStop, autoAccount, todayTradePnl, effectiveDailyTarget, setLastAutoStopDate, journalMoney]);
   return (
     <Card>
       <CardContent className="p-4 grid md:grid-cols-4 gap-4">
@@ -6559,9 +6715,9 @@ function CapitalAndRiskCard({
                       "Reset ALL trades and sessions and unlock starting capital?",
                     )
                   ) {
-                    localStorage.removeItem("ust-trades");
-                    localStorage.removeItem("ust-session-id");
-                    localStorage.removeItem("ust-session-history");
+                    localStorage.removeItem(storageKey("ust-trades"));
+                    localStorage.removeItem(storageKey("ust-session-id"));
+                    localStorage.removeItem(storageKey("ust-session-history"));
                     location.reload();
                   }
                 }}
@@ -6580,8 +6736,8 @@ function CapitalAndRiskCard({
             onChange={(e) => setRiskPct(Number(e.target.value) || 0)}
           />
         </div>
-        <InfoStat label="Current Equity" value={currency(equity)} />
-        <InfoStat label="Risk Amount (auto)" value={currency(riskAmount)} />
+        <InfoStat label="Current Equity" value={journalMoney(equity)} />
+        <InfoStat label="Risk Amount (auto)" value={journalMoney(riskAmount)} />
         <div className="md:col-span-4 rounded-xl border border-[#D4AF37]/30 bg-[#D4AF37]/10 p-3">
           <div className="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
             <div>
@@ -6589,8 +6745,8 @@ function CapitalAndRiskCard({
                 UST Smart Risk Recommendation
               </div>
               <div className="mt-1 text-xs text-slate-300">
-                Planning target requires {targetRiskPct.toFixed(2)}% ({currency(targetRiskAmount)}) per trade.
-                Recommended now: {recommendedRiskPct.toFixed(2)}% ({currency(recommendedRiskAmount)}).
+                Planning target requires {targetRiskPct.toFixed(2)}% ({journalMoney(targetRiskAmount)}) per trade.
+                Recommended now: {recommendedRiskPct.toFixed(2)}% ({journalMoney(recommendedRiskAmount)}).
               </div>
             </div>
             {setRecommendedRiskPct && recommendedRiskPct > 0 && (
@@ -6662,12 +6818,13 @@ function CapitalAndRiskSummary({
   riskAmount: number;
   riskPct: number;
 }) {
+  const journalMoney = useJournalMoney();
   return (
     <Card>
       <CardContent className="p-4 grid md:grid-cols-3 gap-4">
-        <InfoStat label="Current Equity" value={currency(equity)} />
+        <InfoStat label="Current Equity" value={journalMoney(equity)} />
         <InfoStat label="Risk % per Trade" value={`${fmt(riskPct)}%`} />
-        <InfoStat label="Risk Amount (auto)" value={currency(riskAmount)} />
+        <InfoStat label="Risk Amount (auto)" value={journalMoney(riskAmount)} />
       </CardContent>
     </Card>
   );
@@ -6791,6 +6948,7 @@ function MarketSizerRowDeriv({
   market: MarketName;
   riskAmount: number;
 }) {
+  const journalMoney = useJournalMoney();
   const storageKey = `ust-riskpips-${market}`;
   const [riskPips, setRiskPips] = useState<number>(() => {
     const raw =
@@ -6822,7 +6980,7 @@ function MarketSizerRowDeriv({
           <strong>{lot}</strong>
         </div>
         <div className="text-[11px] text-slate-400 mt-1">
-          Risk: {currency(riskAmount)}
+          Risk: {journalMoney(riskAmount)}
         </div>
       </div>
     </div>
@@ -7088,6 +7246,7 @@ function MultiQuickLogger({
     rows: { market: string; strategy: StrategyName; pnl: number }[],
   ) => void;
 }) {
+  const { currencyCode } = useContext(JournalAccountContext);
   type Pending = {
     id: string;
     market: string;
@@ -7188,7 +7347,7 @@ function MultiQuickLogger({
               </div>
 
               <div className="md:col-span-2">
-                <Label>PnL (USD)</Label>
+                <Label>PnL ({currencyCode})</Label>
                 <Input
                   type="number"
                   step="0.01"
@@ -7231,6 +7390,8 @@ function JournalGrouped({
   sessionId: string | null;
   startBalance: number;
 }) {
+  const { storageKey } = useContext(JournalAccountContext);
+  const journalMoney = useJournalMoney();
   const [journalSearch, setJournalSearch] = React.useState("");
   const [journalFilter, setJournalFilter] = React.useState<
     "all" | "wins" | "losses" | "withdrawals" | "deposits"
@@ -7241,7 +7402,7 @@ function JournalGrouped({
 
   const histRaw =
     typeof window !== "undefined"
-      ? localStorage.getItem("ust-session-history")
+      ? localStorage.getItem(storageKey("ust-session-history"))
       : "[]";
   const hist: string[] = histRaw ? JSON.parse(histRaw) : [];
   const sessionsSorted = [...hist].map(Number).sort((a, b) => a - b);
@@ -7424,7 +7585,7 @@ function JournalGrouped({
                               className={`text-xl font-black ${total >= 0 ? "text-emerald-400" : "text-rose-400"}`}
                             >
                               {total >= 0 ? "+" : ""}
-                              {currency(Number(total.toFixed(2)))}
+                              {journalMoney(Number(total.toFixed(2)))}
                             </div>
                             {pct && (
                               <span className="text-xs text-slate-400">
@@ -7497,7 +7658,7 @@ function JournalGrouped({
                                   className={`font-black md:col-span-1 md:text-right ${amountTone}`}
                                 >
                                   {isWithdrawal ? "-" : isDeposit || amount >= 0 ? "+" : ""}
-                                  {currency(Number(amount.toFixed(2)))}
+                                  {journalMoney(Number(amount.toFixed(2)))}
                                 </div>
                                 <div className="md:col-span-1 md:text-right">
                                   <Button
@@ -7541,13 +7702,13 @@ function JournalGrouped({
               <div className="space-y-2">
                 <MetricRow
                   label="Best Trade"
-                  value={currency(Number(bestTrade.toFixed(2)))}
+                  value={journalMoney(Number(bestTrade.toFixed(2)))}
                   tone="positive"
                   icon="growth"
                 />
                 <MetricRow
                   label="Worst Trade"
-                  value={currency(Number(worstTrade.toFixed(2)))}
+                  value={journalMoney(Number(worstTrade.toFixed(2)))}
                   tone="negative"
                   icon="down"
                 />
@@ -7595,10 +7756,10 @@ function JournalGrouped({
                         className={`text-xl font-black ${(selectedTrade.kind ?? "trade") === "withdrawal" ? "text-[#F6C945]" : (selectedTrade.kind ?? "trade") === "deposit" ? "text-emerald-400" : (selectedTrade.pnl || 0) >= 0 ? "text-emerald-400" : "text-rose-400"}`}
                       >
                         {(selectedTrade.kind ?? "trade") === "withdrawal"
-                          ? `-${currency(selectedTrade.amount || 0)}`
+                          ? `-${journalMoney(selectedTrade.amount || 0)}`
                           : (selectedTrade.kind ?? "trade") === "deposit"
-                            ? `+${currency(selectedTrade.amount || 0)}`
-                            : `${(selectedTrade.pnl || 0) >= 0 ? "+" : ""}${currency(selectedTrade.pnl || 0)}`}
+                            ? `+${journalMoney(selectedTrade.amount || 0)}`
+                            : `${(selectedTrade.pnl || 0) >= 0 ? "+" : ""}${journalMoney(selectedTrade.pnl || 0)}`}
                       </p>
                     </div>
                     <div className="rounded-xl border border-slate-800 bg-slate-950/50 p-3">
@@ -7670,6 +7831,7 @@ function JournalStat({
    Analytics
 ============================================================================ */
 function AnalyticsPanel({ trades }: { trades: TradeRow[] }) {
+  const journalMoney = useJournalMoney();
   const analytics = useMemo(() => {
     const tradeOnly = trades
       .filter((t) => !["withdrawal", "deposit"].includes(t.kind ?? "trade"))
@@ -7845,7 +8007,7 @@ function AnalyticsPanel({ trades }: { trades: TradeRow[] }) {
           <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-4">
             <AnalyticsStat
               title="Net PnL"
-              value={`${analytics.pnl >= 0 ? "+" : ""}${currency(Number(analytics.pnl.toFixed(2)))}`}
+              value={`${analytics.pnl >= 0 ? "+" : ""}${journalMoney(Number(analytics.pnl.toFixed(2)))}`}
               hint={`${analytics.closed} closed trades`}
               tone={analytics.pnl >= 0 ? "positive" : "negative"}
             />
@@ -7877,7 +8039,7 @@ function AnalyticsPanel({ trades }: { trades: TradeRow[] }) {
             />
             <AnalyticsStat
               title="Expectancy"
-              value={`${analytics.expectancy >= 0 ? "+" : ""}${currency(Number(analytics.expectancy.toFixed(2)))}`}
+              value={`${analytics.expectancy >= 0 ? "+" : ""}${journalMoney(Number(analytics.expectancy.toFixed(2)))}`}
               hint="Average value per trade"
               tone={analytics.expectancy >= 0 ? "positive" : "negative"}
             />
@@ -7929,7 +8091,7 @@ function AnalyticsPanel({ trades }: { trades: TradeRow[] }) {
                       color: "#fff",
                     }}
                     formatter={(value: number) => [
-                      currency(Number(value)),
+                      journalMoney(Number(value)),
                       "Cumulative PnL",
                     ]}
                   />
@@ -7961,7 +8123,7 @@ function AnalyticsPanel({ trades }: { trades: TradeRow[] }) {
                 label="Best Market"
                 value={
                   analytics.bestMarket
-                    ? `${analytics.bestMarket.name} • ${currency(analytics.bestMarket.pnl)}`
+                    ? `${analytics.bestMarket.name} • ${journalMoney(analytics.bestMarket.pnl)}`
                     : "Waiting for data"
                 }
               />
@@ -7975,11 +8137,11 @@ function AnalyticsPanel({ trades }: { trades: TradeRow[] }) {
               />
               <InsightRow
                 label="Best Trade"
-                value={`${analytics.bestTrade >= 0 ? "+" : ""}${currency(Number(analytics.bestTrade.toFixed(2)))}`}
+                value={`${analytics.bestTrade >= 0 ? "+" : ""}${journalMoney(Number(analytics.bestTrade.toFixed(2)))}`}
               />
               <InsightRow
                 label="Worst Trade"
-                value={`${analytics.worstTrade >= 0 ? "+" : ""}${currency(Number(analytics.worstTrade.toFixed(2)))}`}
+                value={`${analytics.worstTrade >= 0 ? "+" : ""}${journalMoney(Number(analytics.worstTrade.toFixed(2)))}`}
               />
             </div>
           </CardContent>
@@ -8028,7 +8190,7 @@ function AnalyticsPanel({ trades }: { trades: TradeRow[] }) {
                       color: "#fff",
                     }}
                     formatter={(value: number) => [
-                      currency(Number(value)),
+                      journalMoney(Number(value)),
                       "PnL",
                     ]}
                   />
@@ -8167,6 +8329,7 @@ function PerformanceTable({
   }>;
   empty: string;
 }) {
+  const journalMoney = useJournalMoney();
   return (
     <Card className="border-slate-800/80 bg-[#0b1220] text-slate-100">
       <CardContent className="p-5">
@@ -8189,7 +8352,7 @@ function PerformanceTable({
                   className={`col-span-2 text-right font-black ${r.pnl >= 0 ? "text-emerald-400" : "text-rose-400"}`}
                 >
                   {r.pnl >= 0 ? "+" : ""}
-                  {currency(r.pnl)}
+                  {journalMoney(r.pnl)}
                 </div>
                 <div className="col-span-2 text-right text-slate-300">
                   {r.trades}
@@ -8246,6 +8409,7 @@ function SmartCoachPanel({
   sessionTarget: string;
   setupsToday: string;
 }) {
+  const journalMoney = useJournalMoney();
   const isLocked = locked && lockOnHit;
   const riskControlled =
     !recommendedRiskPct || riskPct <= recommendedRiskPct * 1.1;
@@ -8326,7 +8490,7 @@ function SmartCoachPanel({
             <span
               className={`text-lg font-black ${pnl >= 0 ? "text-emerald-300" : "text-rose-300"}`}
             >
-              {currency(pnl)}
+              {journalMoney(pnl)}
             </span>
           </div>
         </div>
@@ -8389,6 +8553,7 @@ function PlanningPage({
   tradingDays: number;
   monthlyProgress: number;
 }) {
+  const journalMoney = useJournalMoney();
   const remaining = Math.max(0, monthlyTarget - monthlyProgress);
   const progressPct = monthlyTarget > 0 ? Math.min(100, (monthlyProgress / monthlyTarget) * 100) : 0;
 
@@ -8418,10 +8583,10 @@ function PlanningPage({
         </CardHeader>
         <CardContent className="space-y-4">
           <div className="grid gap-3 md:grid-cols-4">
-            <DashCard title="Monthly Cost Target" value={currency(monthlyTarget)} hint="Auto-fills monthly target" tone="blue" icon="scale" />
-            <DashCard title="Weekly Target" value={currency(weeklyTarget)} hint="Auto-filled from planning" tone="positive" icon="calendar" />
-            <DashCard title="Daily Target" value={currency(dailyTarget)} hint={`${tradingDays} Mon–Fri days this month`} tone="positive" icon="growth" />
-            <DashCard title="Remaining" value={currency(remaining)} hint={`${fmt(progressPct)}% covered this month`} tone={remaining <= 0 && monthlyTarget > 0 ? "positive" : "neutral"} icon="wallet" />
+            <DashCard title="Monthly Cost Target" value={journalMoney(monthlyTarget)} hint="Auto-fills monthly target" tone="blue" icon="scale" />
+            <DashCard title="Weekly Target" value={journalMoney(weeklyTarget)} hint="Auto-filled from planning" tone="positive" icon="calendar" />
+            <DashCard title="Daily Target" value={journalMoney(dailyTarget)} hint={`${tradingDays} Mon–Fri days this month`} tone="positive" icon="growth" />
+            <DashCard title="Remaining" value={journalMoney(remaining)} hint={`${fmt(progressPct)}% covered this month`} tone={remaining <= 0 && monthlyTarget > 0 ? "positive" : "neutral"} icon="wallet" />
           </div>
 
           <div className="rounded-2xl border border-slate-700/70 bg-slate-950/50 p-3">
@@ -8752,6 +8917,7 @@ function GoalProgress({
   progress: number;
   target: number;
 }) {
+  const journalMoney = useJournalMoney();
   const pct = useMemo(() => {
     if (!target || !isFinite(target)) return 0;
     return Math.max(0, Math.min(100, (progress / target) * 100));
@@ -8779,13 +8945,13 @@ function GoalProgress({
         <span>
           Progress:{" "}
           <strong className="text-slate-100">
-            {currency(Number(progress.toFixed(2)))}
+            {journalMoney(Number(progress.toFixed(2)))}
           </strong>
         </span>
         <span>
           Target:{" "}
           <strong className="text-slate-100">
-            {currency(Number((target || 0).toFixed(2)))}
+            {journalMoney(Number((target || 0).toFixed(2)))}
           </strong>
         </span>
       </div>
@@ -8803,14 +8969,27 @@ function GoalProgress({
    Pro Calendar (heatmap + monthly/weekly summaries + click day drill-down)
 ============================================================================ */
 function OldCalendar({
+  startBalance,
   trades,
   withdrawals,
   deposits,
 }: {
+  startBalance: number;
   trades: { ts?: number; pnl?: number; symbol?: string; notes?: string }[];
   withdrawals: { ts?: number; amount?: number }[];
   deposits: { ts?: number; amount?: number }[];
 }) {
+  const { currencyCode } = useContext(JournalAccountContext);
+  const compactMoney = useMemo(() => new Intl.NumberFormat("en-US", {
+    style: "currency",
+    currency: currencyCode,
+    currencyDisplay: "narrowSymbol",
+    notation: "compact",
+    maximumFractionDigits: 1,
+    signDisplay: "always",
+  }), [currencyCode]);
+  const journalMoney = useJournalMoney();
+  const signedMoney = (amount: number) => `${amount >= 0 ? "+" : ""}${journalMoney(amount)}`;
   const [viewDate, setViewDate] = useState(() => {
     const d = new Date();
     d.setDate(1);
@@ -8839,11 +9018,7 @@ function OldCalendar({
     return keyOf(d);
   }
 
-  const startBalanceRaw =
-    typeof window !== "undefined"
-      ? Number(localStorage.getItem("ust-start-balance") || 0)
-      : 0;
-  const startBalance = startBalanceRaw > 0 ? startBalanceRaw : 1000;
+
   const days = useMemo(() => {
     const start = startOfCalendar(viewDate);
     const arr: Date[] = [];
@@ -9062,7 +9237,7 @@ function OldCalendar({
         <div className="mt-5 grid gap-3 sm:grid-cols-2 xl:grid-cols-6">
           <CalendarMetric
             label="Month PnL"
-            value={`${calendarStats.monthlyPnl >= 0 ? "+" : ""}${currency(Number(calendarStats.monthlyPnl.toFixed(2)))}`}
+            value={`${calendarStats.monthlyPnl >= 0 ? "+" : ""}${journalMoney(Number(calendarStats.monthlyPnl.toFixed(2)))}`}
             tone={
               calendarStats.monthlyPnl > 0
                 ? "good"
@@ -9088,12 +9263,12 @@ function OldCalendar({
           />
           <CalendarMetric
             label="Best Day"
-            value={`${calendarStats.bestDay >= 0 ? "+" : ""}${currency(Number(calendarStats.bestDay.toFixed(2)))}`}
+            value={`${calendarStats.bestDay >= 0 ? "+" : ""}${journalMoney(Number(calendarStats.bestDay.toFixed(2)))}`}
             tone="good"
           />
           <CalendarMetric
             label="Withdrawn"
-            value={`-${currency(Number(calendarStats.monthlyWithdrawals.toFixed(2)))}`}
+            value={`-${journalMoney(Number(calendarStats.monthlyWithdrawals.toFixed(2)))}`}
             tone="bad"
           />
         </div>
@@ -9114,9 +9289,9 @@ function OldCalendar({
             <div className="text-[10px] font-bold uppercase tracking-wider opacity-80">
               Month PnL
             </div>
-            <div className="text-lg font-black">
+            <div className="break-all text-base font-black tabular-nums">
               {calendarStats.monthlyPnl >= 0 ? "+" : ""}
-              {currency(Number(calendarStats.monthlyPnl.toFixed(2)))}
+              {journalMoney(Number(calendarStats.monthlyPnl.toFixed(2)))}
             </div>
           </div>
         </div>
@@ -9163,7 +9338,7 @@ function OldCalendar({
             const dayPnl = day?.pnl || 0;
             const hasActivity =
               !!day && (day.trades > 0 || day.withdrawals > 0 || day.deposits > 0);
-            const compactPnl = `${dayPnl >= 0 ? "+" : "-"}$${Math.abs(dayPnl).toFixed(0)}`;
+            const compactPnl = compactMoney.format(dayPnl);
             const cellTone = !hasActivity
               ? "border-slate-800 bg-slate-950/35 text-slate-400"
               : dayPnl >= 0
@@ -9174,7 +9349,7 @@ function OldCalendar({
                 type="button"
                 key={i}
                 onClick={() => setSelectedKey(k)}
-                className={`relative min-h-[64px] rounded-xl border p-1.5 text-left transition ${cellTone} ${inMonth ? "opacity-100" : "opacity-25"} ${isToday ? "ring-1 ring-[#F6C945]" : ""} ${selectedKey === k ? "ring-2 ring-[#F6C945]" : ""}`}
+                className={`relative min-w-0 min-h-[64px] rounded-xl border p-1.5 text-left transition ${cellTone} ${inMonth ? "opacity-100" : "opacity-25"} ${isToday ? "ring-1 ring-[#F6C945]" : ""} ${selectedKey === k ? "ring-2 ring-[#F6C945]" : ""}`}
               >
                 <div className="flex items-center justify-between">
                   <span className="text-xs font-black">{d.getDate()}</span>
@@ -9187,7 +9362,8 @@ function OldCalendar({
                 {hasActivity ? (
                   <div className="mt-2">
                     <div
-                      className={`whitespace-nowrap text-[11px] font-black leading-none tracking-tight ${dayPnl >= 0 ? "text-emerald-300" : "text-rose-300"}`}
+                      title={signedMoney(dayPnl)}
+                      className={`break-all text-[10px] font-black tabular-nums leading-tight tracking-tight ${dayPnl >= 0 ? "text-emerald-300" : "text-rose-300"}`}
                     >
                       {compactPnl}
                     </div>
@@ -9216,7 +9392,7 @@ function OldCalendar({
                 Best Day
               </div>
               <div className="text-base font-black text-emerald-300">
-                +{currency(Number(calendarStats.bestDay.toFixed(2)))}
+                +{journalMoney(Number(calendarStats.bestDay.toFixed(2)))}
               </div>
             </div>
             <div className="rounded-xl bg-rose-500/10 p-3">
@@ -9224,7 +9400,7 @@ function OldCalendar({
                 Worst Day
               </div>
               <div className="text-base font-black text-rose-300">
-                {currency(Number(calendarStats.worstDay.toFixed(2)))}
+                {journalMoney(Number(calendarStats.worstDay.toFixed(2)))}
               </div>
             </div>
           </div>
@@ -9251,6 +9427,7 @@ function OldCalendar({
                 const dayPnl = day?.pnl || 0;
                 const hasActivity =
                   !!day && (day.trades > 0 || day.withdrawals > 0 || day.deposits > 0);
+                const dayAmount = signedMoney(dayPnl);
                 const winRate = day?.trades ? (day.wins / day.trades) * 100 : 0;
                 const pct =
                   startBalance > 0 ? (dayPnl / startBalance) * 100 : 0;
@@ -9261,7 +9438,7 @@ function OldCalendar({
                     key={i}
                     onClick={() => setSelectedKey(k)}
                     className={[
-                      "min-h-[112px] sm:min-h-[118px] rounded-xl border border-slate-800 p-3 text-left transition duration-200 hover:-translate-y-0.5 hover:border-[#F6C945]/55",
+                      "min-w-0 min-h-[112px] sm:min-h-[118px] rounded-xl border border-slate-800 p-2 text-left transition duration-200 hover:-translate-y-0.5 hover:border-[#F6C945]/55",
                       heatClass(dayPnl, hasActivity),
                       inMonth ? "opacity-100" : "opacity-35",
                       isToday
@@ -9293,10 +9470,10 @@ function OldCalendar({
                     {hasActivity ? (
                       <div className="mt-4 space-y-1.5">
                         <div
-                          className={`text-base sm:text-lg font-extrabold ${pnlTone(dayPnl)}`}
+                          title={dayAmount}
+                          className={`break-all text-xs font-extrabold tabular-nums leading-tight tracking-tight ${pnlTone(dayPnl)}`}
                         >
-                          {dayPnl >= 0 ? "+" : ""}
-                          {currency(Number(dayPnl.toFixed(2)))}
+                          {dayAmount.length > 12 ? compactMoney.format(dayPnl) : dayAmount}
                         </div>
                         <div className="flex items-center justify-between text-[11px] text-slate-300">
                           <span>{day?.trades || 0} trades</span>
@@ -9356,7 +9533,7 @@ function OldCalendar({
                     className={`mt-1 text-3xl font-black ${pnlTone(selectedDay.pnl)}`}
                   >
                     {selectedDay.pnl >= 0 ? "+" : ""}
-                    {currency(Number(selectedDay.pnl.toFixed(2)))}
+                    {journalMoney(Number(selectedDay.pnl.toFixed(2)))}
                   </p>
                 </div>
 
@@ -9382,7 +9559,7 @@ function OldCalendar({
                   <div className="rounded-xl border border-slate-700 bg-slate-950/40 p-3">
                     <span className="text-slate-400">Best Trade</span>
                     <strong className="block text-emerald-300">
-                      {currency(
+                      {journalMoney(
                         Number(
                           Math.max(
                             0,
@@ -9395,7 +9572,7 @@ function OldCalendar({
                   <div className="rounded-xl border border-slate-700 bg-slate-950/40 p-3">
                     <span className="text-slate-400">Worst Trade</span>
                     <strong className="block text-rose-300">
-                      {currency(
+                      {journalMoney(
                         Number(
                           Math.min(
                             0,
@@ -9410,14 +9587,14 @@ function OldCalendar({
                 {selectedDay.deposits > 0 && (
                   <div className="rounded-xl border border-emerald-400/30 bg-emerald-500/10 p-3 text-sm text-emerald-200">
                     Deposit: +
-                    {currency(Number(selectedDay.deposits.toFixed(2)))}
+                    {journalMoney(Number(selectedDay.deposits.toFixed(2)))}
                   </div>
                 )}
 
                 {selectedDay.withdrawals > 0 && (
                   <div className="rounded-xl border border-rose-400/30 bg-rose-500/10 p-3 text-sm text-rose-200">
                     Withdrawal: -
-                    {currency(Number(selectedDay.withdrawals.toFixed(2)))}
+                    {journalMoney(Number(selectedDay.withdrawals.toFixed(2)))}
                   </div>
                 )}
 
@@ -9444,7 +9621,7 @@ function OldCalendar({
                         className={`font-extrabold ${pnlTone(Number(t.pnl || 0))}`}
                       >
                         {Number(t.pnl || 0) >= 0 ? "+" : ""}
-                        {currency(Number(Number(t.pnl || 0).toFixed(2)))}
+                        {journalMoney(Number(Number(t.pnl || 0).toFixed(2)))}
                       </div>
                     </div>
                   ))}
@@ -9489,9 +9666,9 @@ function OldCalendar({
                       <span className="text-sm font-semibold text-slate-300">
                         Week {idx + 1}
                       </span>
-                      <span className={`font-extrabold ${pnlTone(pnl)}`}>
+                      <span className={`min-w-0 break-all text-right text-sm font-extrabold tabular-nums ${pnlTone(pnl)}`}>
                         {pnl >= 0 ? "+" : ""}
-                        {currency(Number(pnl.toFixed(2)))}
+                        {journalMoney(Number(pnl.toFixed(2)))}
                       </span>
                     </div>
                     <div className="mt-1 flex items-center justify-between text-xs text-slate-400">
@@ -9528,11 +9705,11 @@ function CalendarMetric({
           : "text-slate-100 border-slate-700 bg-slate-950/35";
 
   return (
-    <div className={`rounded-xl border p-4 ${toneClass}`}>
+    <div className={`min-w-0 rounded-xl border p-4 ${toneClass}`}>
       <p className="text-xs font-semibold uppercase tracking-wider text-slate-400">
         {label}
       </p>
-      <p className="mt-2 text-xl font-black">{value}</p>
+      <p className="mt-2 break-all text-base font-black tabular-nums">{value}</p>
     </div>
   );
 }
@@ -9650,7 +9827,6 @@ function AutoImportPanel({
     enabled,
     setEnabled,
     account,
-    setAccount,
     since,
     setSince,
     lastSync,
@@ -9659,6 +9835,7 @@ function AutoImportPanel({
     lastBlocked,
     lastError,
   } = useSheetsImporter(addTradesBulkFn);
+  const { storageKey } = useContext(JournalAccountContext);
 
   // Manual backfill/import range. This allows old trades to be pulled even after auto-sync has moved forward.
   const [manualFrom, setManualFrom] = React.useState<string>(since || "");
@@ -9693,7 +9870,7 @@ function AutoImportPanel({
 
       // Dedupe against the actual journal, not the last sync time.
       // This lets you import older dates without creating duplicates.
-      const existingRaw = localStorage.getItem("ust-trades");
+      const existingRaw = localStorage.getItem(storageKey("ust-trades"));
       const existing: TradeRow[] = existingRaw ? JSON.parse(existingRaw) : [];
       const existingKeys = new Set(existing.map(tradeUniqueKey));
 
@@ -9717,12 +9894,12 @@ function AutoImportPanel({
         addTradesBulkFn(deduped.unique);
       }
 
-      localStorage.setItem("ust:lastSync", JSON.stringify(Date.now()));
+      localStorage.setItem(storageKey("ust:lastSync"), JSON.stringify(Date.now()));
       localStorage.setItem(
-        "ust:lastImportedCount",
+        storageKey("ust:lastImportedCount"),
         JSON.stringify(deduped.unique.length),
       );
-      localStorage.setItem("ust:lastDuplicateBlocked", JSON.stringify(blocked));
+      localStorage.setItem(storageKey("ust:lastDuplicateBlocked"), JSON.stringify(blocked));
 
       setManualResult({ imported: deduped.unique.length, blocked });
     } catch (e) {
@@ -9829,16 +10006,6 @@ function AutoImportPanel({
             <option value="true">Yes</option>
             <option value="false">No</option>
           </select>
-        </div>
-
-        <div className="md:col-span-3">
-          <label className="block text-xs mb-1">Account #</label>
-          <input
-            value={account}
-            onChange={(e) => setAccount(e.target.value)}
-            placeholder="12345789"
-            className="w-full border rounded px-2 py-1"
-          />
         </div>
 
         <div className="md:col-span-3">
