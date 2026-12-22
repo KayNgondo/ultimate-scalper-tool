@@ -520,6 +520,7 @@ function buildSheetsUrl(account: string, since?: string) {
     const u = new URL(SHEETS_URL);
     u.searchParams.set("readToken", SHEETS_TOKEN);
     u.searchParams.set("account", account);
+    u.searchParams.set("discipline","1");
     if (since) u.searchParams.set("since", since);
     return u.toString();
   } catch {
@@ -1103,6 +1104,7 @@ function useSheetsImporter(addTradesBulk: (rows: TradeRow[]) => void) {
         return { imported: 0, blocked: 0, ok: false };
       }
 
+      cacheBrokerDays(storageKey("ust-cockpit-days-v3"),data);
       const items: SheetItem[] = data.items || [];
       const rows = normalizeToTradeRows(items);
 
@@ -1164,12 +1166,16 @@ function useSheetsImporter(addTradesBulk: (rows: TradeRow[]) => void) {
     setLastError,
   ]);
 
-  // poll every 20s
-  React.useEffect(() => {
-    runImport(); // first tick
-    const t = setInterval(runImport, 20000);
-    return () => clearInterval(t);
-  }, [runImport]);
+  // A new import callback is created when state changes. Keep the interval stable.
+  const latestImport=React.useRef(runImport);
+  React.useEffect(()=>{latestImport.current=runImport;},[runImport]);
+  React.useEffect(()=>{
+    if(!enabled || !account)return;
+    const poll=()=>void latestImport.current();
+    poll();
+    const t=window.setInterval(poll,20000);
+    return ()=>window.clearInterval(t);
+  },[enabled,account,since]);
 
   return {
     enabled,
@@ -1599,28 +1605,40 @@ function ShareResults({days,cash,capital,initialDate,initialMode="Daily"}:{
     else if(view==="Journey")paintStudio(el,journey,currencyCode,hide);
     else paintPerformance(el,report,currencyCode,hide);
   },[view,trade,journey,currencyCode,hide,report]);
+  // Prepare a real image before the gesture. The native share call must be synchronous with the tap.
+  const [asset,setAsset]=useState<{file:File; url:string; draw:typeof renderCard}|null>(null);
+  const [showImage,setShowImage]=useState(false);
+  const fileDate=view==="Journey"?days[days.length-1]?.key:view==="Receipt"?date:ymdLocal(report.from);
+  const filename="UST-"+(view==="Performance"?mode:view)+"-"+fileDate+".png";
   useEffect(()=>{
-    if(open && canvas.current && ready)renderCard(canvas.current);
-    setMessage("");
-  },[open,ready,renderCard]);
-  async function save(native:boolean){
-    if(!ready || !canvas.current)return;
+    setMessage("");setShowImage(false);setAsset(null);
+    if(!open || !canvas.current || !ready)return;
+    let active=true, url="";
+    const el=canvas.current;
     try {
-      renderCard(canvas.current);
-      const data=canvas.current.toDataURL("image/png");
-      const name="UST-"+(view==="Performance"?mode:view)+"-"+(view==="Journey"?days[days.length-1].key:view==="Receipt"?date:ymdLocal(report.from))+".png";
-      if(native){
-        const raw=atob(data.split(",")[1]);
-        const file=new File([Uint8Array.from(raw,x=>x.charCodeAt(0))],name,{type:"image/png"});
-        if(navigator.canShare?.({files:[file]})){
-          await navigator.share({files:[file],title:"UST Share Studio"});return;
-        }
-        setMessage("Sharing is unavailable here. Save the PNG and share it from your photos.");return;
-      }
-      const a=document.createElement("a");a.href=data;a.download=name;a.click();
-    } catch(e) {
-      if(!(e instanceof DOMException && e.name==="AbortError"))setMessage("Could not export. Try saving the PNG in your browser.");
-    }
+      renderCard(el);
+      el.toBlob(blob=>{
+        if(!active)return;
+        if(!blob){setMessage("Image unavailable. Close the studio and try again.");return;}
+        url=URL.createObjectURL(blob);
+        setAsset({file:new File([blob],filename,{type:"image/png"}),url,draw:renderCard});
+      },"image/png");
+    } catch {setMessage("This browser cannot create a PNG. Open the journal in Safari or Chrome.");}
+    return ()=>{active=false;if(url)URL.revokeObjectURL(url);};
+  },[open,ready,renderCard,filename]);
+  const png=asset?.draw===renderCard && asset.file.name===filename?asset:null;
+  function fallback(note:string){
+    setMessage(note);setShowImage(true);
+    requestAnimationFrame(()=>dialog.current?.querySelector("[data-save-image]")?.scrollIntoView({block:"nearest"}));
+  }
+  function shareImage(){
+    if(!png)return;
+    const payload={files:[png.file]};
+    const unavailable=()=>fallback("File sharing is unavailable here. Press and hold the image to save or share it, or open the journal in Safari or Chrome.");
+    try {
+      if(!navigator.share || (navigator.canShare && !navigator.canShare(payload)))return unavailable();
+      navigator.share(payload).catch(e=>{if(e?.name!=="AbortError")unavailable();});
+    }catch{unavailable();}
   }
   const field="min-w-0 w-full rounded-xl border border-slate-700 bg-[#121e31] px-2 py-2.5 text-sm text-white [color-scheme:dark]";
   const latestInMonth=days.filter(d=>d.key.slice(0,7)===initialDate.slice(0,7)).slice(-1)[0];
@@ -1670,18 +1688,108 @@ function ShareResults({days,cash,capital,initialDate,initialMode="Daily"}:{
           <canvas ref={canvas} className="mx-auto block h-auto max-h-[43dvh] max-w-full rounded-xl" aria-label={view+" preview"} />
           <p className="my-3 text-xs leading-relaxed text-slate-300">{view==="Performance" && hide ? report.opening>0 ? "Percentages use the opening journal balance. Cash flows during the period are excluded." : "Showing outcomes only. No positive opening balance is available." : view==="Receipt" ? "One recorded close, including partial closes. " + (hide?"Price, size and PnL amounts are hidden.":"Money amounts and available execution details are visible.") : view==="Journey" ? "Each point adds one trading day’s net PnL. Deposits and withdrawals are excluded." : "Money amounts are visible."} Account details and balances stay private.</p>
           <div className="flex gap-2">
-            <button type="button" className="flex-1 rounded-xl border border-slate-600 py-3 text-sm" onClick={()=>save(false)}>Save PNG</button>
-            <button type="button" className="flex-1 rounded-xl bg-[#F6C945] py-3 font-bold text-black" onClick={()=>save(true)}>Share</button>
+            <a href={png?.url} download={filename} aria-disabled={!png}
+              className="flex-1 rounded-xl border border-slate-600 py-3 text-center text-sm aria-disabled:opacity-50"
+              onClick={()=>{if(png && (navigator.maxTouchPoints>0 || window.matchMedia("(pointer: coarse)").matches))
+                fallback("Check Downloads. To save to Photos instead, press and hold the image below.");}}>{png?"Save PNG":"Preparing..."}</a>
+            <button type="button" disabled={!png} className="flex-1 rounded-xl bg-[#F6C945] py-3 font-bold text-black disabled:opacity-50" onClick={shareImage}>Share</button>
           </div>
+          {png && <button type="button" className="mt-2 w-full py-2 text-xs text-amber-200 underline" onClick={()=>fallback("Press and hold the image for save and share options.")}>View full-size PNG</button>}
+          {showImage && png && <div data-save-image="">
+            <p role="status" className="my-2 text-xs text-amber-200">{message}</p>
+            <img src={png.url} alt="UST performance image" className="w-full rounded-xl" style={{WebkitTouchCallout:"default"}} />
+            <a href={png.url} rel="noopener" target="_blank" className="block py-3 text-center text-sm underline">Open image in a new tab</a>
+          </div>}
         </> : <p className="py-6 text-sm">{days.length?"Choose a period with closed trades.":"Your first recorded trade will unlock Share Studio."}</p>}
-        <p role="status" className="mt-2 text-xs text-amber-300">{message}</p>
+        <p role="status" className="mt-2 text-xs text-amber-300">{showImage?"":message}</p>
       </>}
     </dialog>
   </>;
 }
 
+type BrokerFacts = {
+  slots:number;lock:number;last:number;after:number;flags:number;missing:number;manual:number;
+  legs:Array<{symbol:string;done:boolean;planned:boolean;loss:boolean;actual:number|null;target:number|null}>;
+};
+type BrokerDays=Record<string,BrokerFacts>;
+function cacheBrokerDays(key:string,data: {discipline?:BrokerDays}){
+  if(!data?.discipline)return;
+  const value=JSON.stringify(data.discipline);
+  try{
+    if(localStorage.getItem(key)===value)return;
+    localStorage.setItem(key,value);
+  }catch{/* Keep displaying the current report even if local storage is full. */}
+  window.dispatchEvent(new CustomEvent("ust-discipline",{detail:{key,days:data.discipline}}));
+}
+function useBrokerDays(key:string){
+  const [days,setDays]=useState<BrokerDays>({});
+  useEffect(()=>{
+    function receive(event:Event){
+      const info=(event as CustomEvent).detail;
+      if(info.key===key)setDays(info.days);
+    }
+    function load(){try{setDays(JSON.parse(localStorage.getItem(key)||"{}")||{});}catch{setDays({});}}
+    load();
+    window.addEventListener("ust-discipline",receive);
+    window.addEventListener("storage",load);
+    return ()=>{window.removeEventListener("ust-discipline",receive);window.removeEventListener("storage",load);};
+  },[key]);
+  return days;
+}
+function autoRules(f:BrokerFacts|undefined):UstReview{
+  if(!f)return {};
+  const auto:UstReview={};
+  if(f.slots>0 && f.legs.length<=2*f.slots && !f.missing)auto.setups=f.slots;
+  if(f.lock===1)auto.target=f.after?"no":"yes";
+  const complete=f.slots>0 && !f.missing && f.legs.length===2*f.slots;
+  if(f.flags & 7)auto.patience="no";
+  else if(complete && !f.manual && !f.flags)auto.patience="yes";
+  if(complete && f.legs.every(l=>l.done)){
+    if(f.legs.every(l=>l.planned))auto.exit="yes";
+    if(!f.legs.some(l=>l.loss))auto.loss="na";
+  }
+  return auto;
+}
+function mergeReview(manual:UstReview={},f:BrokerFacts|undefined,prior:boolean):UstReview{
+  if(!f)return manual;
+  const a=autoRules(f);
+  // Keep an explicit exception. A new fill or lock invalidates stale confirmations.
+  const changed=manual.basis!==undefined && manual.basis!==JSON.stringify(f);
+  const r:UstReview={...(changed?{}:manual),...a};
+  if(!changed)for(const rule of reviewRules)if(manual[rule.id]==="no")r[rule.id]="no";
+  if(!changed && manual.setups===4)r.setups=4;
+  const allClosed=f.legs.length>0 && f.legs.every(l=>l.done) && !f.missing;
+  const final=prior || !!f.lock || f.slots>=3;
+  if(!r.target && (prior || f.slots===3) && allClosed && !f.lock)r.target="na";
+  if(!r.target && f.lock===2)r.target="na";
+  r.finished=(allClosed && final || !!r.finished && !f.legs.some(l=>!l.done)) && reviewResult(r).complete;
+  if(!f.legs.length && !f.slots && manual.finished)r.finished=true;
+  if(!f.legs.length && f.slots && !f.missing)r.finished=false;
+  return r;
+}
+function BrokerSummary({facts}:{facts:BrokerFacts}){
+  const f=facts;
+  return <div className="my-3 rounded-xl border border-emerald-400/25 bg-emerald-500/5 p-3 text-xs leading-relaxed text-slate-200">
+    <div className="flex flex-wrap items-center justify-between gap-2 font-bold text-emerald-300">
+      <span>MT5 · {f.slots}/3 slots used</span>
+      <span>{f.lock===1?"Target lock":f.lock===2?"Protection lock":"No lock reported"}</span>
+    </div>
+    <p className="text-slate-400">Last cockpit change · {new Date(f.last).toISOString().slice(0,16).replace("T"," ")} broker time</p>
+    {f.legs.map((l,i)=><div key={i} className="mt-1 flex flex-wrap justify-between gap-1">
+      <b>{l.symbol} · {i+1}</b><span>Plan {l.target??"—"}R · {l.done?l.actual===null?"Review":l.actual+"R":"Open or syncing"}</span>
+    </div>)}
+    {!!f.after && <p className="text-rose-200">Entry recorded after the target lock.</p>}
+    {!!f.flags && <p className="text-amber-200">Entry warnings · {["Roadmap","H1 alignment","Continuation","EMA distance","EMA touch"].filter((_,i)=>f.flags & (1<<i)).join(", ")}</p>}
+    {!!f.missing && <p>Unmatched account entries require review.</p>}
+    {f.legs.length>2*f.slots && <p>More entries than reported slots. Confirm the total across terminals.</p>}
+    {!!f.slots && !f.legs.length && !f.missing && <p>Waiting for matched entries. Unfilled reservations are not scored.</p>}
+    <p className="mt-1">R uses price movement before costs. A reserved slot can include a rejected order.</p>
+  </div>;
+}
+
 type RuleAnswer = "yes" | "no" | "na";
 type UstReview = {
+  basis?:string;
   setups?: number;
   target?: RuleAnswer;
   exit?: RuleAnswer;
@@ -1723,10 +1831,13 @@ function reviewCue(r:UstReview) {
   return "Wait for full confirmation. Three setups are a ceiling, never a quota.";
 }
 
-function ReviewPanel({day,review,changeDay,update,storageError}:{
+function ReviewPanel({day,review,changeDay,update,storageError,facts}:{
+  facts?:BrokerFacts;
   day:string; review:UstReview; changeDay:(key:string)=>void; update:(next:UstReview)=>void; storageError:boolean;
 }) {
   const result=reviewResult(review);
+  const auto=autoRules(facts);
+  const waiting=facts && (facts.legs.some(l=>!l.done) || (!!facts.slots && !facts.legs.length && !facts.missing));
   const choice=(on:boolean,bad=false)=>`min-h-[40px] flex-1 rounded-xl border px-2 py-2 text-xs font-bold ${on ?
     bad?"border-rose-400/70 bg-rose-500/15 text-rose-200":"border-[#F6C945] bg-[#F6C945] text-slate-950"
     :"border-slate-700 bg-slate-950/50 text-slate-200"}`;
@@ -1736,32 +1847,38 @@ function ReviewPanel({day,review,changeDay,update,storageError}:{
       <input aria-label="MT5 broker day" type="date" value={day} onChange={e=>{if(e.target.value) changeDay(e.target.value);}}
         className="min-w-0 rounded-lg border border-slate-700 bg-slate-950 p-2 text-sm [color-scheme:dark]" />
     </div>
-    <p className="mt-2 text-xs leading-relaxed text-slate-300">Select the broker date shown in MT5. Your self-review starts on the local date and saves on this device for this account.</p>
+    <p className="mt-2 text-xs leading-relaxed text-slate-300">{facts?"MT5 fills the rules it can check. Confirm any remaining questions.":"Select your broker day. Until MT5 reports arrive, use the manual review."} Personal answers stay on this device.</p>
+    {facts && <BrokerSummary facts={facts} />}
     {storageError && <p role="alert" className="text-rose-300">Storage unavailable. Changes may be lost when you leave.</p>}
-    <fieldset className="mt-4">
+    {auto.setups===undefined && <fieldset className="mt-4">
       <legend className="text-sm font-bold">1. How many setups did you take?</legend>
       <p className="mb-2 mt-1 text-xs text-slate-300">Use the cockpit count across all charts. Two legs or partial closes from one setup count once.</p>
       <div className="flex gap-1.5">{[0,1,2,3,4].map(n=>
         <button type="button" key={n} aria-pressed={review.setups===n} className={choice(review.setups===n,n===4)}
           onClick={()=>update(n===0?{setups:0}:{...review,setups:n,finished:false})}>{n===4?"4+":n}</button>)}</div>
-    </fieldset>
-    <div aria-live="polite" className="my-3 rounded-xl bg-[#F6C945]/10 p-3 text-sm font-semibold text-[#F6C945]">{review.setups===0?"No setup today. Waiting for a valid signal is part of the plan. No score recorded.":reviewCue(review)}</div>
+    </fieldset>}
+    <div aria-live="polite" className="my-3 rounded-xl bg-[#F6C945]/10 p-3 text-sm font-semibold text-[#F6C945]">{review.setups===0?"No setup today. Waiting for a valid signal is part of the plan. No score recorded.":facts?.lock===2?"Protection lock. No new setups.":reviewCue(review)}</div>
     {review.setups!==0 && <>
-      {reviewRules.map((r,i)=><fieldset key={r.id} className="mb-4">
+      {reviewRules.map((r,i)=>auto[r.id] || (r.id==="target" && facts && review.target==="na" && review.finished) || (waiting && (r.id==="exit"||r.id==="loss")) ? (
+        <div key={r.id} className="mb-3 flex flex-wrap justify-between gap-1 text-sm">
+          <span>{i+2}. {r.title}</span>
+          <strong className={review[r.id]==="no"?"text-rose-300":"text-emerald-300"}>{r.id==="target" && review.target==="na"?"Not reached":!auto[r.id]?"Pending close":review[r.id]==="no"?"Review needed":review[r.id]==="na"?"No loss":"MT5 · Met"}</strong>
+        </div>
+      ):<fieldset key={r.id} className="mb-4">
         <legend className="text-sm font-bold">{i+2}. {r.title}</legend>
         <p className="mb-2 mt-1 text-xs leading-relaxed text-slate-300">{r.prompt}</p>
         <div className="flex gap-2">{(["yes","no","na"] as const).map(v=>v==="na"&&!r.skip?null:
           <button type="button" key={v} aria-pressed={review[r.id]===v} className={choice(review[r.id]===v,v==="no")}
             onClick={()=>update({...review,[r.id]:v,finished:false})}>{v==="na"?r.skip:v==="yes"?"Yes":"No"}</button>)}</div>
       </fieldset>)}
-      {result.score===null ? <button type="button" disabled={!result.complete}
+      {result.score===null ? <button type="button" disabled={!result.complete || waiting}
         className="w-full rounded-xl bg-[#F6C945] p-3 text-sm font-bold text-slate-950 disabled:bg-slate-800 disabled:text-slate-300"
-        onClick={()=>update({...review,finished:true})}>{result.complete?"Finish my review":`${result.answered} of 5 answered`}</button>
+        onClick={()=>update({...review,finished:true})}>{waiting?"Waiting for closed deals":result.complete?"Finish my review":`${result.answered} of 5 answered`}</button>
         : <div role="status" className="rounded-xl border border-slate-700 p-3">
             <div className="flex justify-between font-bold"><span>Rules followed · {result.applicable-result.missed.length}/{result.applicable}</span><span className="text-[#F6C945]">{result.score}/100</span></div>
             <p className="mt-2 text-sm">{result.missed[0] ?? "You followed your plan. A planned loss is still a disciplined outcome."}</p>
           </div>}
-      <p className="mt-2 text-xs leading-relaxed text-slate-400">Finish after all setups have closed. Each applicable rule counts equally. “Not reached” and “No loss” are excluded. Editing an answer reopens the review. This review sends no orders or stop commands.</p>
+      <p className="mt-2 text-xs leading-relaxed text-slate-400">Finish after all setups have closed. Each applicable rule counts equally. “Not reached” and “No loss” are excluded. MT5 scores may update as records arrive. This review sends no orders or stop commands.</p>
     </>}
   </section>;
 }
@@ -1773,7 +1890,7 @@ function ReviewHistory({reviews}:{reviews:UstReviews}) {
   let streak=0;
   for(const item of scored){if(item.score!==100)break;streak++;}
   return <div className="mt-3 rounded-xl border border-slate-700 p-3">
-    <h4 className="text-sm font-bold text-[#F6C945]">MT5 rules · Self-reviews</h4>
+    <h4 className="text-sm font-bold text-[#F6C945]">MT5 rules · Daily reviews</h4>
     {!recent.length?<p className="mt-1 text-xs text-slate-300">Complete the five-rule review in Checklist to track consistency.</p>:<>
       <div className="mt-2 grid grid-cols-2 gap-2 text-xs text-slate-300">
         <div>Perfect reviews in a row<strong className="block text-xl text-white">{streak}</strong></div>
@@ -3350,10 +3467,18 @@ function PageInner({ activeTab, setActiveTab }: {
 
   const cashHistory = useMemo(() => [...depositRows,...withdrawalRows], [depositRows,withdrawalRows]);
   const reviewKey=storageKey("ust-review-v1");
-  const [reviews,setReviews]=useState<UstReviews>({});
+  const [manualReviews,setReviews]=useState<UstReviews>({});
+  const brokerDays=useBrokerDays(storageKey("ust-cockpit-days-v3"));
+  const lastBrokerDay=Object.keys(brokerDays).sort().pop() || "";
+  const brokerDate=lastBrokerDay && Math.abs(Date.parse(lastBrokerDay)-Date.parse(localDate))<=86400000 ? lastBrokerDay : localDate;
+  const reviews=useMemo(()=>{
+    const out={...manualReviews};
+    for(const [key,f] of Object.entries(brokerDays))out[key]=mergeReview(manualReviews[key],f,key<lastBrokerDay);
+    return out;
+  },[manualReviews,brokerDays,lastBrokerDay]);
   const [reviewError,setReviewError]=useState(false);
   const [chosenDay,chooseDay]=useState("");
-  const reviewDay=chosenDay || localDate;
+  const reviewDay=chosenDay || brokerDate;
   useEffect(()=>{
     try {
       const data=JSON.parse(localStorage.getItem(reviewKey) || "{}");
@@ -3361,7 +3486,7 @@ function PageInner({ activeTab, setActiveTab }: {
     } catch {setReviewError(true);}
   },[reviewKey]);
   function saveReview(next:UstReview){
-    const updated={...reviews,[reviewDay]:next};
+    const updated={...manualReviews,[reviewDay]:{...next,basis:JSON.stringify(brokerDays[reviewDay])}};
     setReviews(updated);
     try {localStorage.setItem(reviewKey,JSON.stringify(updated));setReviewError(false);}
     catch {setReviewError(true);}
@@ -3369,9 +3494,9 @@ function PageInner({ activeTab, setActiveTab }: {
   const review=reviews[reviewDay] ?? {};
   const disciplineScore=reviewResult(review).score;
   const disciplineText=disciplineScore===null?(review.setups===0?"No setups":"Pending"):`${disciplineScore}/100`;
-  const disciplineHint=disciplineScore===null?"Self-review · "+reviewDay:disciplineLabel(disciplineScore)+" · "+reviewDay;
-  const reviewForm=<ReviewPanel day={reviewDay} review={review} changeDay={key=>chooseDay(key===localDate?"":key)} update={saveReview} storageError={reviewError} />;
-  const cue=reviewDay===localDate ? reviewCue(review) : "Reviewing "+reviewDay+". Check the current broker day and setup count in MT5.";
+  const disciplineHint=disciplineScore===null?"Daily review · "+reviewDay:disciplineLabel(disciplineScore)+" · "+reviewDay;
+  const reviewForm=<ReviewPanel facts={brokerDays[reviewDay]} day={reviewDay} review={review} changeDay={key=>chooseDay(key===brokerDate?"":key)} update={saveReview} storageError={reviewError} />;
+  const cue=reviewDay===brokerDate ? brokerDays[reviewDay]?.lock===2?"MT5 protection lock. No new setups.":reviewCue(review) : "Reviewing "+reviewDay+". Check the current broker day and setup count in MT5.";
   // === Trading history view: dashboard + coach use all journal trades, not sessions ===
   const hasSessionActivity = useMemo(() => {
     return tradeRows.length > 0 || Math.abs(totalTradePnlAllTime) > 0.0000001;
@@ -5846,7 +5971,7 @@ function PageInner({ activeTab, setActiveTab }: {
                 <div className="rounded-xl border border-[#D4AF37]/30 bg-[#D4AF37]/5 p-3 space-y-2">
                   <div className="flex items-center justify-between">
                     <span className="text-sm font-medium text-slate-200">
-                      Self-review · {reviewDay}
+                      Daily review · {reviewDay}
                     </span>
                     <span className="text-sm font-bold text-[#F6C945]">
                       {disciplineText}
@@ -10313,6 +10438,7 @@ function AutoImportPanel({
       const data = await r.json();
       if (!data?.ok) return;
 
+      cacheBrokerDays(storageKey("ust-cockpit-days-v3"),data);
       let rows = normalizeToTradeRows(data.items || []);
 
       // Optional end-date filter for manual backfills.
