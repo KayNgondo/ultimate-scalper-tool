@@ -1368,7 +1368,7 @@ function InsightStrip({days}: {days: UstDay[]}) {
   </section>;
 }
 
-function DisciplineRuns({days,limit,score}: {days:UstDay[];limit:number;score:number}) {
+function DisciplineRuns({days,limit,reviews}: {days:UstDay[];limit:number;reviews:UstReviews}) {
   const money=useJournalMoney();
   const s=ustStreaks(days,limit);
   const enabled=limit>0 && days.length>0;
@@ -1376,8 +1376,9 @@ function DisciplineRuns({days,limit,score}: {days:UstDay[];limit:number;score:nu
   return <section className="mb-4 rounded-2xl border border-slate-700 bg-[#0b1423] p-4 text-white">
     <div className="flex flex-wrap items-center justify-between gap-2">
       <h3 className="font-black uppercase tracking-wider text-[#F6C945]">Discipline & streaks</h3>
-      <span className={`text-sm font-bold ${score>=90?"text-emerald-300":score>=75?"text-yellow-300":score>=50?"text-orange-300":"text-rose-300"}`}>Today · {score}/100 · {disciplineLabel(score)}</span>
     </div>
+    <ReviewHistory reviews={reviews} />
+    <h4 className="mt-4 text-sm font-bold">Results from closed trades</h4>
     <div className="my-3 grid grid-cols-2 gap-2 sm:grid-cols-3">
       {[["Current limit streak",enabled?s.run:"—"],["Best limit streak",enabled?s.best:"—"],["Within limit",enabled?pct(s.inside):"—"],
         ["Winning days in a row",days.length?s.winRun:"—"],["Best winning streak",days.length?s.bestWins:"—"],["Profitable days",pct(s.green)]].map(([name,value],i)=>
@@ -1385,7 +1386,7 @@ function DisciplineRuns({days,limit,score}: {days:UstDay[];limit:number;score:nu
         <strong className={`text-xl ${i<3?"text-[#F6C945]":"text-white"}`}>{value}</strong></div>)}
     </div>
     <p className="text-xs leading-relaxed text-slate-300">{limit>0 ? `Using today’s ${money(limit)} loss limit across ${days.length} completed trading days. Hitting the limit at any close breaks the streak, even after recovery.` : "Set Daily Max Loss on the Dashboard to compare past trading days with your limit."} Days without trades are skipped.</p>
-    <details className="mt-2 text-xs text-slate-400"><summary className="cursor-pointer">About this score</summary><p className="mt-2">Today’s score estimates preparation, risk settings, account health and closed trading activity. Streaks use recorded net closes in local time. The journal cannot verify historical settings, floating losses or risk at entry.</p></details>
+    <p className="mt-1 text-xs text-slate-400">These statistics use local dates and closed PnL. They are separate from the five-rule review.</p>
   </section>;
 }
 
@@ -1679,63 +1680,111 @@ function ShareResults({days,cash,capital,initialDate,initialMode="Daily"}:{
   </>;
 }
 
-function computeDisciplineScore(input: {
-  startBalance: number;
-  equity: number;
-  pnl: number;
-  tradesCount: number;
-  maxLoss: number;
-  lockOnHit: boolean;
-  locked: boolean;
-  profitOnlyMode: boolean;
-  riskPct: number;
-  recommendedRiskPct: number;
-  whyTrade: string;
-  mentalReady: string;
-  sessionTarget: string;
-  setupsToday: string;
+type RuleAnswer = "yes" | "no" | "na";
+type UstReview = {
+  setups?: number;
+  target?: RuleAnswer;
+  exit?: RuleAnswer;
+  patience?: RuleAnswer;
+  loss?: RuleAnswer;
+  finished?: boolean;
+};
+type UstReviews = Record<string,UstReview>;
+const reviewRules = [
+  {id:"target", title:"Stop at the daily target", prompt:"After MT5 reached the daily target, did I stop taking new setups?", skip:"Not reached", lesson:"Walk away when the MT5 target is reached, even if another signal appears."},
+  {id:"exit", title:"Respect the planned R", prompt:"Did I follow my planned stop, target and exit rules on every setup, including any EA protection exits?", skip:"", lesson:"Set the exit plan before entry. Let the agreed stop, target or protection rule decide the exit."},
+  {id:"patience", title:"Wait for confirmation", prompt:"Did I wait for every setup to form fully before entering?", skip:"", lesson:"Wait for every required confirmation. A missed trade is acceptable."},
+  {id:"loss", title:"Accept the loss", prompt:"After a loss, did I accept it without chasing it, increasing size to recover or forcing a new entry?", skip:"No loss", lesson:"After a loss, pause. A new entry needs an independent, fully confirmed setup."},
+] as const;
+
+function reviewResult(review:UstReview) {
+  const n=review.setups;
+  const countKnown=typeof n==="number" && Number.isInteger(n) && n>=0 && n<=4;
+  const missed:string[]=[];
+  if(countKnown && (n ?? 0) > 3)missed.push("Stop after three setups across all charts. A slot is optional.");
+  let answered=countKnown?1:0, applicable=1;
+  for(const r of reviewRules) {
+    const value=review[r.id];
+    if(value==="na" && r.skip){answered++;continue;}
+    applicable++;
+    if(value==="yes" || value==="no")answered++;
+    if(value==="no")missed.push(r.lesson);
+  }
+  const complete=answered===5 && !!n;
+  const score=complete && review.finished ? Math.round(100*(applicable-missed.length)/applicable) : null;
+  return {answered,applicable,missed,complete,score};
+}
+
+function reviewCue(r:UstReview) {
+  if(r.target==="yes" || r.target==="no")return "Daily target reached. No new setups today.";
+  if((r.setups??0)>=3)return "Three setups used. Manage existing positions only.";
+  if(r.finished)return "Review complete. Leave the next setup for another day.";
+  if(r.loss==="no")return "Pause after a loss. There is no need to win it back today.";
+  return "Wait for full confirmation. Three setups are a ceiling, never a quota.";
+}
+
+function ReviewPanel({day,review,changeDay,update,storageError}:{
+  day:string; review:UstReview; changeDay:(key:string)=>void; update:(next:UstReview)=>void; storageError:boolean;
 }) {
-  // Start at 100 and subtract penalties (simple + explainable)
-  let score = 100;
+  const result=reviewResult(review);
+  const choice=(on:boolean,bad=false)=>`min-h-[40px] flex-1 rounded-xl border px-2 py-2 text-xs font-bold ${on ?
+    bad?"border-rose-400/70 bg-rose-500/15 text-rose-200":"border-[#F6C945] bg-[#F6C945] text-slate-950"
+    :"border-slate-700 bg-slate-950/50 text-slate-200"}`;
+  return <section className="rounded-2xl border border-[#D4AF37]/40 bg-[#0b1423] p-4 text-slate-100">
+    <div className="flex flex-wrap items-center justify-between gap-2">
+      <h3 className="text-lg font-black text-[#F6C945]">UST discipline review</h3>
+      <input aria-label="MT5 broker day" type="date" value={day} onChange={e=>{if(e.target.value) changeDay(e.target.value);}}
+        className="min-w-0 rounded-lg border border-slate-700 bg-slate-950 p-2 text-sm [color-scheme:dark]" />
+    </div>
+    <p className="mt-2 text-xs leading-relaxed text-slate-300">Select the broker date shown in MT5. Your self-review starts on the local date and saves on this device for this account.</p>
+    {storageError && <p role="alert" className="text-rose-300">Storage unavailable. Changes may be lost when you leave.</p>}
+    <fieldset className="mt-4">
+      <legend className="text-sm font-bold">1. How many setups did you take?</legend>
+      <p className="mb-2 mt-1 text-xs text-slate-300">Use the cockpit count across all charts. Two legs or partial closes from one setup count once.</p>
+      <div className="flex gap-1.5">{[0,1,2,3,4].map(n=>
+        <button type="button" key={n} aria-pressed={review.setups===n} className={choice(review.setups===n,n===4)}
+          onClick={()=>update(n===0?{setups:0}:{...review,setups:n,finished:false})}>{n===4?"4+":n}</button>)}</div>
+    </fieldset>
+    <div aria-live="polite" className="my-3 rounded-xl bg-[#F6C945]/10 p-3 text-sm font-semibold text-[#F6C945]">{review.setups===0?"No setup today. Waiting for a valid signal is part of the plan. No score recorded.":reviewCue(review)}</div>
+    {review.setups!==0 && <>
+      {reviewRules.map((r,i)=><fieldset key={r.id} className="mb-4">
+        <legend className="text-sm font-bold">{i+2}. {r.title}</legend>
+        <p className="mb-2 mt-1 text-xs leading-relaxed text-slate-300">{r.prompt}</p>
+        <div className="flex gap-2">{(["yes","no","na"] as const).map(v=>v==="na"&&!r.skip?null:
+          <button type="button" key={v} aria-pressed={review[r.id]===v} className={choice(review[r.id]===v,v==="no")}
+            onClick={()=>update({...review,[r.id]:v,finished:false})}>{v==="na"?r.skip:v==="yes"?"Yes":"No"}</button>)}</div>
+      </fieldset>)}
+      {result.score===null ? <button type="button" disabled={!result.complete}
+        className="w-full rounded-xl bg-[#F6C945] p-3 text-sm font-bold text-slate-950 disabled:bg-slate-800 disabled:text-slate-300"
+        onClick={()=>update({...review,finished:true})}>{result.complete?"Finish my review":`${result.answered} of 5 answered`}</button>
+        : <div role="status" className="rounded-xl border border-slate-700 p-3">
+            <div className="flex justify-between font-bold"><span>Rules followed · {result.applicable-result.missed.length}/{result.applicable}</span><span className="text-[#F6C945]">{result.score}/100</span></div>
+            <p className="mt-2 text-sm">{result.missed[0] ?? "You followed your plan. A planned loss is still a disciplined outcome."}</p>
+          </div>}
+      <p className="mt-2 text-xs leading-relaxed text-slate-400">Finish after all setups have closed. Each applicable rule counts equally. “Not reached” and “No loss” are excluded. Editing an answer reopens the review. This review sends no orders or stop commands.</p>
+    </>}
+  </section>;
+}
 
-  // Basic reality checks
-  if (input.startBalance <= 0) score -= 20;
-  if (input.equity <= 0) score -= 20;
-
-  // Guardrails
-  if (input.maxLoss <= 0) score -= 12;
-  if (!input.lockOnHit) score -= 10;
-
-  // If max loss is set and pnl blew past it, big penalty
-  if (input.maxLoss > 0 && input.pnl <= -Math.abs(input.maxLoss)) score -= 35;
-  if (input.locked && input.pnl < 0) score -= 6; // got locked on a losing day
-
-  // Over-risking (keep realistic)
-  if (input.riskPct > 10) score -= 20;
-  else if (input.riskPct > 6) score -= 12;
-
-  // Reward when user follows the recommended risk (6 losses = giveback)
-  if (input.recommendedRiskPct > 0 && input.riskPct <= input.recommendedRiskPct)
-    score += 4;
-  if (input.profitOnlyMode) score += 3;
-
-  // Preparation fields (legit psychology)
-  const filled = [
-    input.whyTrade,
-    input.mentalReady,
-    input.sessionTarget,
-    input.setupsToday,
-  ].filter((v) => String(v || "").trim().length > 0).length;
-  if (filled <= 1) score -= 12;
-  else if (filled === 2) score -= 6;
-
-  // Trading behavior
-  if (input.tradesCount === 0) score -= 18;
-
-
-  // Clamp 0..100
-  score = Math.max(0, Math.min(100, Math.round(score)));
-  return score;
+function ReviewHistory({reviews}:{reviews:UstReviews}) {
+  const scored=Object.entries(reviews).map(([date,r])=>({date,score:reviewResult(r).score}))
+    .filter((x):x is {date:string;score:number}=>x.score!==null).sort((a,b)=>b.date.localeCompare(a.date));
+  const recent=scored.slice(0,30);
+  let streak=0;
+  for(const item of scored){if(item.score!==100)break;streak++;}
+  return <div className="mt-3 rounded-xl border border-slate-700 p-3">
+    <h4 className="text-sm font-bold text-[#F6C945]">MT5 rules · Self-reviews</h4>
+    {!recent.length?<p className="mt-1 text-xs text-slate-300">Complete the five-rule review in Checklist to track consistency.</p>:<>
+      <div className="mt-2 grid grid-cols-2 gap-2 text-xs text-slate-300">
+        <div>Perfect reviews in a row<strong className="block text-xl text-white">{streak}</strong></div>
+        <div>Average · last {recent.length} {recent.length===1?"review":"reviews"}<strong className="block text-xl text-white">{Math.round(recent.reduce((n,d)=>n+d.score,0)/recent.length)}/100</strong></div>
+      </div>
+      <details className="mt-2 text-xs text-slate-300"><summary className="cursor-pointer">Review history</summary>
+        {recent.map(d=><div key={d.date} className="mt-2 flex justify-between"><span>{d.date}</span><strong>{d.score}/100</strong></div>)}
+      </details>
+    </>}
+    <p className="mt-2 text-xs text-slate-400">Only finished reviews count. Unreviewed days are skipped.</p>
+  </div>;
 }
 
 function buildSessionSummary(input: {
@@ -3298,42 +3347,31 @@ function PageInner({ activeTab, setActiveTab }: {
     return () => { window.clearInterval(timer); window.removeEventListener("focus", refresh); };
   }, []);
   const completedDays = useMemo(() => historyDays.filter(d => d.key < localDate), [historyDays, localDate]);
-  const currentDay = historyDays.find(d => d.key === localDate);
+
   const cashHistory = useMemo(() => [...depositRows,...withdrawalRows], [depositRows,withdrawalRows]);
-  const disciplineScore = useMemo(
-    () =>
-      computeDisciplineScore({
-        startBalance,
-        equity,
-        pnl: currentDay?.low ?? 0,
-        tradesCount: currentDay?.rows.length ?? 0,
-        maxLoss,
-        lockOnHit,
-        locked,
-        profitOnlyMode,
-        riskPct,
-        recommendedRiskPct,
-        whyTrade,
-        mentalReady,
-        sessionTarget,
-        setupsToday,
-      }),
-    [
-      startBalance,
-      equity,
-      currentDay,
-      maxLoss,
-      lockOnHit,
-      locked,
-      profitOnlyMode,
-      riskPct,
-      recommendedRiskPct,
-      whyTrade,
-      mentalReady,
-      sessionTarget,
-      setupsToday,
-    ],
-  );
+  const reviewKey=storageKey("ust-review-v1");
+  const [reviews,setReviews]=useState<UstReviews>({});
+  const [reviewError,setReviewError]=useState(false);
+  const [chosenDay,chooseDay]=useState("");
+  const reviewDay=chosenDay || localDate;
+  useEffect(()=>{
+    try {
+      const data=JSON.parse(localStorage.getItem(reviewKey) || "{}");
+      if(data && typeof data==="object" && !Array.isArray(data))setReviews(data);
+    } catch {setReviewError(true);}
+  },[reviewKey]);
+  function saveReview(next:UstReview){
+    const updated={...reviews,[reviewDay]:next};
+    setReviews(updated);
+    try {localStorage.setItem(reviewKey,JSON.stringify(updated));setReviewError(false);}
+    catch {setReviewError(true);}
+  }
+  const review=reviews[reviewDay] ?? {};
+  const disciplineScore=reviewResult(review).score;
+  const disciplineText=disciplineScore===null?(review.setups===0?"No setups":"Pending"):`${disciplineScore}/100`;
+  const disciplineHint=disciplineScore===null?"Self-review · "+reviewDay:disciplineLabel(disciplineScore)+" · "+reviewDay;
+  const reviewForm=<ReviewPanel day={reviewDay} review={review} changeDay={key=>chooseDay(key===localDate?"":key)} update={saveReview} storageError={reviewError} />;
+  const cue=reviewDay===localDate ? reviewCue(review) : "Reviewing "+reviewDay+". Check the current broker day and setup count in MT5.";
   // === Trading history view: dashboard + coach use all journal trades, not sessions ===
   const hasSessionActivity = useMemo(() => {
     return tradeRows.length > 0 || Math.abs(totalTradePnlAllTime) > 0.0000001;
@@ -3466,22 +3504,22 @@ function PageInner({ activeTab, setActiveTab }: {
       });
     else if (s >= 150)
       setBadge({
-        name: "Elite • 150 Trades Mastered",
+        name: "Elite • 150 Trades Logged",
         imagePath: "/badges/elite.png",
       });
     else if (s >= 100)
       setBadge({
-        name: "Diamond • 100 Trades Certified",
+        name: "Diamond • 100 Trades Logged",
         imagePath: "/badges/diamond.png",
       });
     else if (s >= 75)
       setBadge({
-        name: "Platinum • 75 Trades Disciplined",
+        name: "Platinum • 75 Trades Logged",
         imagePath: "/badges/platinum.png",
       });
     else if (s >= 50)
       setBadge({
-        name: "Gold • 50 Trades Consistent",
+        name: "Gold • 50 Trades Logged",
         imagePath: "/badges/gold.png",
       });
     else if (s >= 25)
@@ -5409,21 +5447,21 @@ function PageInner({ activeTab, setActiveTab }: {
                     icon="pie"
                   />
                   <DashCard
-                    title="Today’s Discipline"
-                    value={`${disciplineScore}/100`}
-                    hint={disciplineLabel(disciplineScore)}
-                    tone={
-                      disciplineScore >= 90
-                        ? "positive"
-                        : disciplineScore >= 50
-                          ? "gold"
-                          : "negative"
-                    }
+                    title="Discipline review"
+                    value={disciplineText}
+                    hint={disciplineHint}
+                    tone={disciplineScore===null?"neutral":disciplineScore===100?"positive":disciplineScore>=50?"gold":"negative"}
                     featured
                     icon="shield"
-                    progress={disciplineScore}
+                    progress={disciplineScore ?? undefined}
                   />
                 </div>
+                <details className="rounded-2xl border border-[#D4AF37]/30 bg-[#0b1423] p-3 text-white">
+                  <summary className="cursor-pointer text-sm font-bold text-[#F6C945]">Review my five MT5 rules
+                    <span className="my-2 block font-normal text-slate-300">{cue}</span>
+                  </summary>
+                  {reviewForm}
+                </details>
                 <InsightStrip days={completedDays} />
 
                 <Card className="border-slate-800/80 bg-gradient-to-br from-[#0b1220] to-[#111827] text-slate-100 shadow-xl shadow-black/20">
@@ -5552,8 +5590,7 @@ function PageInner({ activeTab, setActiveTab }: {
                       ⚡
                     </span>
                     <p className="text-sm leading-6 text-slate-300">
-                      All systems operational. Stay disciplined. Trust the
-                      process.
+                      {cue}
                     </p>
                   </div>
                 </div>
@@ -5569,7 +5606,7 @@ function PageInner({ activeTab, setActiveTab }: {
                 losses={losses}
                 bes={bes}
                 winRate={winRate}
-                disciplineScore={disciplineScore}
+                disciplineCue={cue}
                 pnl={totalTradePnlAllTime}
                 maxLoss={maxLoss}
                 riskPct={riskPct}
@@ -5809,22 +5846,22 @@ function PageInner({ activeTab, setActiveTab }: {
                 <div className="rounded-xl border border-[#D4AF37]/30 bg-[#D4AF37]/5 p-3 space-y-2">
                   <div className="flex items-center justify-between">
                     <span className="text-sm font-medium text-slate-200">
-                      Discipline Score
+                      Self-review · {reviewDay}
                     </span>
                     <span className="text-sm font-bold text-[#F6C945]">
-                      {disciplineScore}/100
+                      {disciplineText}
                     </span>
                   </div>
                   <div className="h-2 w-full rounded-full bg-slate-800 overflow-hidden">
                     <div
                       className="h-2 bg-[#D4AF37]"
-                      style={{ width: `${disciplineScore}%` }}
+                      style={{ width: `${disciplineScore ?? 0}%` }}
                     />
                   </div>
                   {currentRuleBadges.length > 0 && (
                     <div className="space-y-1">
                       <div className="text-xs text-slate-400">
-                        Rules Enforced
+                        Journal settings
                       </div>
                       <div className="flex flex-wrap gap-2">
                         {currentRuleBadges.slice(0, 6).map((b: string) => (
@@ -5957,7 +5994,7 @@ function PageInner({ activeTab, setActiveTab }: {
 
         {/* ANALYTICS */}
         <TabsContent value="analytics">
-          <DisciplineRuns days={completedDays} limit={maxLoss} score={disciplineScore} />
+          <DisciplineRuns days={completedDays} limit={maxLoss} reviews={reviews} />
           <AnalyticsPanel trades={tradeRows} />
         </TabsContent>
 
@@ -6274,6 +6311,7 @@ function PageInner({ activeTab, setActiveTab }: {
                 Telegram/Slack if you like.
               </p>
 
+              {reviewForm}
               {/* Set Start Capital + Risk % here (recommended before every session) */}
               <CapitalAndRiskCard
                 startBalance={startBalance}
@@ -6364,7 +6402,7 @@ function PageInner({ activeTab, setActiveTab }: {
                     </div>
                     <div className="grid grid-cols-2 gap-3">
                       <div>
-                        <Label>Planned Trades Per Day</Label>
+                        <Label>Planned trades for sizing</Label>
                         <Input
                           type="number"
                           min="1"
@@ -6394,7 +6432,7 @@ function PageInner({ activeTab, setActiveTab }: {
                       <div className="font-black text-emerald-300">{recommendedRiskPct.toFixed(2)}% / {journalMoney(smartRiskAmount)}</div>
                     </div>
                     <div className="mt-2 text-[11px] text-slate-400">
-                      Formula: remaining monthly target ÷ remaining Mon–Fri days ÷ planned trades ÷ expected R. UST then applies the giveback safety ceiling when active.
+                      This sizing estimate does not change the three-setup cap across all charts. Formula: remaining monthly target ÷ remaining Mon–Fri days ÷ planned trades ÷ expected R. UST then applies the giveback safety ceiling when active.
                     </div>
                   </div>
 
@@ -7263,25 +7301,25 @@ function BadgeShowcase({
     },
     {
       key: "Gold",
-      name: "Gold • 50 Trades Consistent",
+      name: "Gold • 50 Trades Logged",
       at: 50,
       img: "/badges/gold.png",
     },
     {
       key: "Platinum",
-      name: "Platinum • 75 Trades Disciplined",
+      name: "Platinum • 75 Trades Logged",
       at: 75,
       img: "/badges/platinum.png",
     },
     {
       key: "Diamond",
-      name: "Diamond • 100 Trades Certified",
+      name: "Diamond • 100 Trades Logged",
       at: 100,
       img: "/badges/diamond.png",
     },
     {
       key: "Elite",
-      name: "Elite • 150 Trades Mastered",
+      name: "Elite • 150 Trades Logged",
       at: 150,
       img: "/badges/elite.png",
     },
@@ -8797,7 +8835,7 @@ function SmartCoachPanel({
   losses,
   bes,
   winRate,
-  disciplineScore,
+  disciplineCue,
   pnl,
   maxLoss,
   riskPct,
@@ -8813,7 +8851,7 @@ function SmartCoachPanel({
   losses: number;
   bes: number;
   winRate: number;
-  disciplineScore: number;
+  disciplineCue: string;
   pnl: number;
   maxLoss: number;
   riskPct: number;
@@ -8824,35 +8862,13 @@ function SmartCoachPanel({
 }) {
   const journalMoney = useJournalMoney();
   const isLocked = locked && lockOnHit;
-  const riskControlled =
-    !recommendedRiskPct || riskPct <= recommendedRiskPct * 1.1;
-  const netPositive = pnl > 0;
-  const lossRate = closed ? (losses / closed) * 100 : 0;
-
-  const primary = isLocked
-    ? "🚫 Guardrail active — protect the account and review recent trading conditions."
-    : closed >= 10 && winRate < 50
-      ? "⚠️ Win rate needs improvement — identify which market or setup is dragging performance."
-      : closed >= 10 && winRate >= 60
-        ? "✅ Trading performance is healthy — keep risk stable and avoid changing too much."
-        : "🧠 Keep collecting clean trade data — the coach becomes stronger as journal history grows.";
-
+  const primary = isLocked ? "Journal lock active. Pause and review your plan." : disciplineCue;
   const suggestions = [
-    closed
-      ? `📊 ${closed} trades tracked in the journal`
-      : "🟡 Refresh trades to start building performance data",
-    winRate >= 55
-      ? "✅ Overall win rate is acceptable"
-      : "🟡 Improve entries by filtering weaker setups/markets",
-    netPositive
-      ? "✅ Net realised PnL is positive"
-      : "🟡 Net PnL is not positive yet — reduce risk while testing",
-    lossRate >= 50
-      ? "🔴 Loss rate is high — review losing market conditions"
-      : "✅ Loss rate is under control",
-    riskControlled
-      ? "✅ Risk is within the recommended zone"
-      : "🔴 Risk is above the recommended level",
+    "Use a maximum of three setups across all charts. Count both legs together.",
+    "Stop taking setups as soon as the cockpit reaches its daily target.",
+    "Respect the planned R, stop and EA protection rules. A planned loss can earn full marks.",
+    "Wait for the complete setup before entering.",
+    "After a loss, pause and reset. Avoid chasing a recovery.",
   ];
 
   return (
@@ -8863,13 +8879,13 @@ function SmartCoachPanel({
             🧠 Smart Coach
           </CardTitle>
           <CardDescription className="text-slate-400">
-            Performance guidance based on all journal trades
+            MT5 reminders · All-time results below
           </CardDescription>
         </div>
         <span
           className={`rounded-full border px-3 py-1 text-xs font-black ${isLocked ? "border-rose-400/40 bg-rose-500/10 text-rose-300" : "border-emerald-400/40 bg-emerald-500/10 text-emerald-300"}`}
         >
-          {isLocked ? "LOCKED" : "ACTIVE"}
+          {isLocked ? "LOCKED" : "REVIEW"}
         </span>
       </CardHeader>
       <CardContent className="space-y-3">
