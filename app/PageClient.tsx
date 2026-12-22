@@ -1470,6 +1470,110 @@ function paintPerformance(canvas: HTMLCanvasElement, report: ReturnType<typeof s
   text("Journal  /  Local dates",1010,1280,23,dim,410,"right",500);
 }
 
+type StudioView = "Performance" | "Receipt" | "Journey";
+function receiptDetails(t: TradeRow) {
+  // Legacy AUTO notes contain execution details. Never print arbitrary journal notes.
+  const match = t.source === "auto" && /^AUTO • (BUY|SELL|) • vol ([0-9.]+) @ ([0-9.]+)$/.exec(t.notes || "");
+  if (!match || !(Number(match[2])>0 && Number(match[3])>0)) return null;
+  return {side: t.extId?.startsWith("mt5|") ? match[1] : "", volume:match[2], price:match[3]};
+}
+
+function journeySeries(days: UstDay[], span:number) {
+  const active = span ? days.slice(-span) : days;
+  let count=0, net=0, positive=0;
+  const values=[0];
+  for (const d of active) {
+    net=Math.round((net+d.net)*100)/100;
+    values.push(net);
+    count+=d.rows.length;
+    if(d.net>0) positive++;
+  }
+  return {active,values,net,count,positive};
+}
+
+function paintStudio(canvas:HTMLCanvasElement, item:TradeRow | ReturnType<typeof journeySeries>, code:AccountCurrency, hide:boolean) {
+  canvas.width=1080; canvas.height=1350;
+  const c=canvas.getContext("2d")!;
+  const journey="values" in item;
+  const ink="#f6f8ff", muted="#a6b5c9", gold="#f5cf79";
+  const net=journey?item.net:item.pnl;
+  const accent=net>0?"#64ebc6":net<0?"#ff94a6":ink;
+  const money=new Intl.NumberFormat("en-US",{style:"currency",currency:code,currencyDisplay:"narrowSymbol",signDisplay:"exceptZero"});
+  const date=(ts:number)=>new Date(ts).toLocaleDateString("en-GB",{day:"numeric",month:"short",year:"numeric"});
+  const result=hide?(net>0?"Profit":net<0?"Loss":"Break-even"):money.format(net);
+  function text(v:string,x:number,y:number,size:number,color=ink,width=912,right=false,weight=700){
+    c.font=weight+" "+size+"px Arial, sans-serif"; c.fillStyle=color;c.textAlign=right?"right":"left";
+    c.fillText(v,x,y,width);
+  }
+  function line(x:number,y:number,x2:number,y2:number,color="#283952",width=2){
+    c.beginPath();c.moveTo(x,y);c.lineTo(x2,y2);c.strokeStyle=color;c.lineWidth=width;c.stroke();
+  }
+  const bg=c.createLinearGradient(0,0,900,1350);
+  bg.addColorStop(0,"#1c2b41");bg.addColorStop(.44,"#0b1527");bg.addColorStop(1,"#060d19");
+  c.fillStyle=bg;c.fillRect(0,0,1080,1350);
+  const glow=c.createRadialGradient(990,314,10,990,314,560);
+  glow.addColorStop(0,accent+"27");glow.addColorStop(1,accent+"00");
+  c.fillStyle=glow;c.fillRect(0,0,1080,1350);
+  c.save();c.beginPath();c.rect(30,32,1020,530);c.clip();
+  for(let i=0;i<32;i++){
+    c.beginPath();c.ellipse(1030,300,120+i*9,226+i*5,.56,0,Math.PI*2);
+    c.strokeStyle=accent+"22";c.lineWidth=1.5;c.stroke();
+  }
+  c.restore();
+  c.beginPath();c.roundRect(30,30,1020,1290,38);c.strokeStyle="#927a48";c.lineWidth=2;c.stroke();
+  for(let i=0;i<3;i++)line(84+i*18,124,84+i*18,105-i*14,gold,10);
+  text("UST",146,124,55,gold,150,false,900);
+  text(journey?"TRADING JOURNEY":"TRADE RECEIPT",998,116,28,ink,560,true);
+  line(80,164,1000,164,"#f5cf7955");
+  const metric=(x:number,label:string,value:string)=>{
+    text(label,x,1055,23,muted,275);text(value,x,1132,50,ink,265);
+  };
+  if(journey) {
+    const {active,values,count,positive}=item;
+    if(!active.length)return;
+    const dayLabel=(i:number)=>date(new Date(active[i].key+"T00:00:00").getTime());
+    text(dayLabel(0)+"   —   "+dayLabel(active.length-1),80,264,42);
+    text(result,76,423,127,accent,915,false,900);
+    text("CUMULATIVE NET PNL"+(hide?"":"   /   "+code),82,493,27,muted);
+    let lo=0,hi=0;
+    for (const v of values){lo=Math.min(lo,v);hi=Math.max(hi,v);}
+    const y=(v:number)=>hi===lo?740:910-325*(v-lo)/(hi-lo);
+    const x=(i:number)=>88+900*i/(values.length-1);
+    for(let i=0;i<5;i++)line(88,584+82*i,988,584+82*i,"#ffffff12");
+    c.setLineDash([8,9]);line(88,y(0),988,y(0),"#bac9dc88");c.setLineDash([]);
+    const fill=c.createLinearGradient(0,570,0,950);
+    fill.addColorStop(0,accent+"44");fill.addColorStop(1,accent+"02");
+    c.beginPath();values.forEach((v,i)=>i===0?c.moveTo(x(i),y(v)):c.lineTo(x(i),y(v)));
+    c.lineJoin="round";c.strokeStyle=accent;c.lineWidth=7;c.stroke();
+    c.lineTo(988,960);c.lineTo(88,960);c.closePath();c.fillStyle=fill;c.fill();
+    for (const i of [0,values.length-1]) {
+      c.beginPath();c.arc(x(i),y(values[i]),10,0,Math.PI*2);c.fillStyle=i?accent:gold;c.fill();
+    }
+    metric(82,"ACTIVE DAYS",String(active.length));metric(402,"CLOSES",String(count));
+    metric(710,"PROFITABLE DAYS",String(positive)+" / "+active.length);
+  } else {
+    const detail=receiptDetails(item);
+    const time=new Date(item.ts!).toLocaleTimeString("en-GB",{hour:"2-digit",minute:"2-digit",second:"2-digit"});
+    text(item.symbol||"Trade",78,305,106,ink,905,false,900);
+    text(date(item.ts!)+"   /   "+time+" local",82,374,33,muted);
+    text(result,76,542,128,accent,920,false,900);
+    text("CLOSED PNL"+(hide?"":"   /   "+code),82,600,27,muted);
+    c.setLineDash([9,10]);line(80,676,1000,676,"#f5cf7980");c.setLineDash([]);
+    const fields=[["Record",item.source==="auto"?"Imported close":"Journal entry"]];
+    if(detail?.side)fields.push(["Closing deal",detail.side]);
+    if(detail && !hide)fields.push(["Execution price",detail.price],["Deal volume",detail.volume+" lots"]);
+    if(fields.length===1)fields.push(["Outcome",net>0?"Profit":net<0?"Loss":"Break-even"]);
+    fields.forEach(([label,v],i)=>{
+      const pos=700+(i+.62)*450/fields.length;
+      text(label,84,pos,34,muted,370,false,500);text(v,996,pos,39,ink,490,true);
+      if(i<fields.length-1)line(84,pos+42,996,pos+42);
+    });
+  }
+  line(80,1200,1000,1200);
+  text("ULTIMATE SCALPER TOOL",80,1273,26,gold,475);
+  text(journey?"Trading days  /  Cash flows excluded":"Trading journal  /  Local time",1000,1273,23,muted,441,true,500);
+}
+
 function ShareResults({days,cash,capital,initialDate,initialMode="Daily"}:{
   days:UstDay[];cash:TradeRow[];capital:number;initialDate:string;initialMode?:ResultPeriod;
 }) {
@@ -1477,24 +1581,38 @@ function ShareResults({days,cash,capital,initialDate,initialMode="Daily"}:{
   const dialog=React.useRef<HTMLDialogElement>(null);
   const canvas=React.useRef<HTMLCanvasElement>(null);
   const [open,setOpen]=useState(false);
+  const [view,setView]=useState<StudioView>("Performance");
   const [mode,setMode]=useState<ResultPeriod>(initialMode);
   const [date,setDate]=useState(initialDate);
+  const [span,setSpan]=useState(30);
+  const [tradeId,setTradeId]=useState("");
   const [hide,setHide]=useState(true);
   const [message,setMessage]=useState("");
   const report=useMemo(()=>sharePeriod(days,cash,capital,date||initialDate,mode),[days,cash,capital,date,initialDate,mode]);
+  const journey=useMemo(()=>journeySeries(days,span),[days,span]);
+  const tradeDay=days.find(d=>d.key===date);
+  const trade=tradeDay?.rows.find(t=>t.id===tradeId) ?? tradeDay?.rows[tradeDay.rows.length-1];
+  const ready=view==="Receipt"?!!trade:view==="Journey"?!!journey.count:!!date && report.count>0;
+  const renderCard=useCallback((el:HTMLCanvasElement)=>{
+    if(view==="Receipt" && trade)paintStudio(el,trade,currencyCode,hide);
+    else if(view==="Journey")paintStudio(el,journey,currencyCode,hide);
+    else paintPerformance(el,report,currencyCode,hide);
+  },[view,trade,journey,currencyCode,hide,report]);
   useEffect(()=>{
-    if(open && canvas.current && report.count && date)paintPerformance(canvas.current,report,currencyCode,hide);
+    if(open && canvas.current && ready)renderCard(canvas.current);
     setMessage("");
-  },[open,report,currencyCode,hide,date]);
+  },[open,ready,renderCard]);
   async function save(native:boolean){
+    if(!ready || !canvas.current)return;
     try {
-      const data=canvas.current!.toDataURL("image/png");
-      const name="UST-"+mode+"-"+ymdLocal(report.from)+".png";
+      renderCard(canvas.current);
+      const data=canvas.current.toDataURL("image/png");
+      const name="UST-"+(view==="Performance"?mode:view)+"-"+(view==="Journey"?days[days.length-1].key:view==="Receipt"?date:ymdLocal(report.from))+".png";
       if(native){
         const raw=atob(data.split(",")[1]);
         const file=new File([Uint8Array.from(raw,x=>x.charCodeAt(0))],name,{type:"image/png"});
         if(navigator.canShare?.({files:[file]})){
-          await navigator.share({files:[file],title:"UST performance"});return;
+          await navigator.share({files:[file],title:"UST Share Studio"});return;
         }
         setMessage("Sharing is unavailable here. Save the PNG and share it from your photos.");return;
       }
@@ -1503,36 +1621,63 @@ function ShareResults({days,cash,capital,initialDate,initialMode="Daily"}:{
       if(!(e instanceof DOMException && e.name==="AbortError"))setMessage("Could not export. Try saving the PNG in your browser.");
     }
   }
+  const field="min-w-0 w-full rounded-xl border border-slate-700 bg-[#121e31] px-2 py-2.5 text-sm text-white [color-scheme:dark]";
+  const latestInMonth=days.filter(d=>d.key.slice(0,7)===initialDate.slice(0,7)).slice(-1)[0];
   return <>
-    <button type="button" className="rounded-xl border border-amber-400/40 bg-amber-400/10 px-3 py-2 text-sm font-bold text-[#F6C945]" onClick={()=>{
-      setMessage("");setHide(true);setMode(initialMode);setDate(initialDate);setOpen(true);dialog.current?.showModal();
-    }}>Share performance</button>
-    <dialog ref={dialog} aria-label="Share performance" onClose={()=>setOpen(false)}
-      className="m-auto max-h-[94dvh] w-[min(94vw,460px)] overflow-y-auto rounded-2xl border border-slate-700 bg-[#0b1423] p-4 text-slate-100 backdrop:bg-black/80">
+    <button type="button" className="inline-flex items-center gap-2 rounded-xl border border-amber-400/40 bg-amber-400/10 px-3 py-2 text-sm font-bold text-[#F6C945]" onClick={()=>{
+      setMessage("");setHide(true);setMode(initialMode);setDate(initialDate);setView("Performance");setTradeId("");setSpan(30);setOpen(true);dialog.current?.showModal();
+    }}>
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true"><path d="M12 15V3m-5 5 5-5 5 5M4 12v8h16v-8"/></svg>
+      Share Studio
+    </button>
+    <dialog ref={dialog} aria-label="UST Share Studio" onClose={()=>setOpen(false)}
+      className="m-auto max-h-[94dvh] w-[min(94vw,460px)] overflow-y-auto rounded-3xl border border-[#877348] bg-[#0b1423] p-4 text-slate-100 shadow-2xl backdrop:bg-black/80">
       {open && <>
-        <div className="mb-3 flex items-center justify-between"><strong>Performance preview</strong>
-          <button type="button" className="p-2 text-sm" onClick={()=>dialog.current?.close()}>Close</button></div>
-        <div className="grid grid-cols-2 gap-2">
-          <select aria-label="Period" className="min-w-0 rounded-lg bg-slate-800 p-2 text-sm" value={mode} onChange={e=>setMode(e.target.value as ResultPeriod)}>
-            {["Daily","Weekly","Monthly","Calendar"].map(m=><option key={m}>{m}</option>)}
-          </select>
-          <input aria-label="Date in period" type="date" value={date} onChange={e=>setDate(e.target.value)} className="min-w-0 rounded-lg bg-slate-800 p-2 text-sm [color-scheme:dark]" />
+        <div className="mb-3 flex items-center justify-between">
+          <h2 className="text-xl font-bold"><span className="text-[#F6C945]">UST</span> Share Studio</h2>
+          <button type="button" aria-label="Close Share Studio" className="h-9 w-9 rounded-full bg-slate-800 text-xl" onClick={()=>dialog.current?.close()}>×</button>
         </div>
-        <label className="my-3 flex gap-2 text-sm"><input type="checkbox" checked={hide} onChange={e=>setHide(e.target.checked)} /> Hide money amounts</label>
-        {!!report.count && date ? <>
-          <canvas ref={canvas} className="mx-auto block h-auto max-h-[46dvh] max-w-full rounded-lg" aria-label={report.title+" performance preview"} />
-          <p className="my-3 text-xs text-slate-300">{hide ? report.opening>0 ? "Percentages use the journal balance at the start of this period. Cash flows during the period are excluded." : "Showing profit or loss only. No positive opening balance is available." : "Money amounts are visible."} Account details and balances are always hidden.</p>
+        <div className="mb-3 grid grid-cols-3 rounded-xl bg-slate-950 p-1">
+          {(["Performance","Receipt","Journey"] as const).map(v=>
+            <button type="button" key={v} aria-pressed={v===view}
+              onClick={()=>{
+                if(view===v)return;
+                if(v==="Receipt" && !tradeDay){setDate(latestInMonth?.key ?? days[days.length-1]?.key ?? initialDate);setTradeId("");}
+                if(v==="Performance")setDate(initialDate);
+                setView(v);setHide(true);
+              }}
+              className={`rounded-lg py-2.5 text-xs font-bold ${view===v?"bg-[#F6C945] text-slate-950":"text-slate-300"}`}>{v}</button>)}
+        </div>
+        {view==="Journey" ? <select aria-label="Trading journey length" className={field} value={span} onChange={e=>setSpan(Number(e.target.value))}>
+          <option value={7}>Last 7 trading days</option><option value={30}>Last 30 trading days</option>
+          <option value={90}>Last 90 trading days</option><option value={0}>All trading days</option>
+        </select> : <div className={view==="Receipt"?"grid gap-2":"grid grid-cols-2 gap-2"}>
+          {view==="Performance" && <select aria-label="Period" className={field} value={mode} onChange={e=>setMode(e.target.value as ResultPeriod)}>
+            {["Daily","Weekly","Monthly","Calendar"].map(m=><option key={m}>{m}</option>)}
+          </select>}
+          {view==="Receipt" ? <>
+            <select aria-label="Trading day" className={field} value={date} onChange={e=>{setDate(e.target.value);setTradeId("");}}>
+              {days.slice().reverse().map(d=><option key={d.key} value={d.key}>{new Date(d.key+"T00:00:00").toLocaleDateString("en-GB",{day:"numeric",month:"long",year:"numeric"})} · {d.rows.length} {d.rows.length===1?"close":"closes"}</option>)}
+            </select>
+            {tradeDay && <select aria-label="Closed trade" className={field} value={trade?.id} onChange={e=>setTradeId(e.target.value)}>
+              {tradeDay.rows.slice().reverse().map((t,i)=><option key={t.id} value={t.id}>#{tradeDay.rows.length-i} · {t.symbol} · {new Date(t.ts!).toLocaleTimeString("en-GB")} · {t.pnl>0?"Profit":t.pnl<0?"Loss":"Flat"}</option>)}
+            </select>}
+          </> : <input aria-label="Date in period" type="date" value={date} onChange={e=>setDate(e.target.value)} className={field} />}
+        </div>}
+        {ready ? <>
+          <label className="my-3 flex cursor-pointer items-center gap-2 text-sm"><input type="checkbox" className="h-4 w-4 accent-[#F6C945]" checked={hide} onChange={e=>setHide(e.target.checked)} /> Hide money amounts</label>
+          <canvas ref={canvas} className="mx-auto block h-auto max-h-[43dvh] max-w-full rounded-xl" aria-label={view+" preview"} />
+          <p className="my-3 text-xs leading-relaxed text-slate-300">{view==="Performance" && hide ? report.opening>0 ? "Percentages use the opening journal balance. Cash flows during the period are excluded." : "Showing outcomes only. No positive opening balance is available." : view==="Receipt" ? "One recorded close, including partial closes. " + (hide?"Price, size and PnL amounts are hidden.":"Money amounts and available execution details are visible.") : view==="Journey" ? "Each point adds one trading day’s net PnL. Deposits and withdrawals are excluded." : "Money amounts are visible."} Account details and balances stay private.</p>
           <div className="flex gap-2">
             <button type="button" className="flex-1 rounded-xl border border-slate-600 py-3 text-sm" onClick={()=>save(false)}>Save PNG</button>
             <button type="button" className="flex-1 rounded-xl bg-[#F6C945] py-3 font-bold text-black" onClick={()=>save(true)}>Share</button>
           </div>
-        </> : <p className="py-6 text-sm">Choose a period with closed trades.</p>}
+        </> : <p className="py-6 text-sm">{days.length?"Choose a period with closed trades.":"Your first recorded trade will unlock Share Studio."}</p>}
         <p role="status" className="mt-2 text-xs text-amber-300">{message}</p>
       </>}
     </dialog>
   </>;
 }
-
 
 function computeDisciplineScore(input: {
   startBalance: number;
