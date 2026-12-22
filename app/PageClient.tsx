@@ -1292,6 +1292,248 @@ function computeRuleBadges(input: {
   return Array.from(new Set(badges));
 }
 
+type UstDay = { key: string; net: number; low: number; rows: TradeRow[] };
+
+function ustDays(rows: TradeRow[]) {
+  const days = new Map<string, UstDay>();
+  const sorted = rows.filter(t => (!t.kind || t.kind === "trade") && t.ts && Number.isFinite(t.ts) && Number.isFinite(t.pnl))
+    .sort((a,b) => a.ts! - b.ts!);
+  for (const t of sorted) {
+    const key = ymdLocal(new Date(t.ts!));
+    const day = days.get(key) ?? {key, net: 0, low: 0, rows: [] as TradeRow[]};
+    day.rows.push(t);
+    day.net = Math.round((day.net + t.pnl) * 100) / 100;
+    day.low = Math.min(day.low, day.net);
+    days.set(key,day);
+  }
+  return Array.from(days.values());
+}
+
+function ustStreaks(days: UstDay[], limit: number) {
+  let run = 0, best = 0, winRun = 0, bestWins = 0, inside = 0, green = 0;
+  for (const day of days) {
+    const ok = limit > 0 && day.low > -limit;
+    run = ok ? run + 1 : 0;
+    best = Math.max(best, run);
+    winRun = day.net > 0 ? winRun + 1 : 0;
+    bestWins = Math.max(bestWins, winRun);
+    if (day.net > 0) green++;
+    if (ok) inside++;
+  }
+  return {run, best, winRun, bestWins, inside, green};
+}
+
+function disciplineLabel(score:number) {
+  return score >= 90 ? "Excellent" : score >= 75 ? "On track" : score >= 50 ? "Review needed" : "Needs attention";
+}
+
+function InsightStrip({days}: {days: UstDay[]}) {
+  const money = useJournalMoney();
+  const recent = days.slice(-30);
+  const rows = recent.flatMap(d => d.rows);
+  const notes: string[] = [];
+  if (recent.length >= 3 && rows.length >= 10) {
+    const groups = new Map<string,{sum:number; count:number; dates:Set<string>}>();
+    for (const d of recent) for (const t of d.rows) {
+      const symbol = t.symbol?.trim().toUpperCase();
+      if (!symbol || symbol === "UNKNOWN") continue;
+      const g = groups.get(symbol) ?? {sum:0,count:0,dates:new Set<string>()};
+      g.sum += t.pnl; g.count++; g.dates.add(d.key);
+      groups.set(symbol,g);
+    }
+    const markets = Array.from(groups).filter(([,g])=>g.count>=5 && g.dates.size>=3).sort((a,b)=>b[1].sum-a[1].sum);
+    if (markets.length >= 2) {
+      const [symbol,g] = markets[0];
+      notes.push(`${symbol} had the highest net PnL of ${markets.length} qualifying markets. ${money(g.sum)} across ${g.count} closed trades.`);
+    }
+    const busy = recent.filter(d=>d.rows.length>5);
+    if (busy.length>=3) {
+      const part = (late:boolean) => busy.reduce((n,d)=>n+(late?d.rows.slice(5):d.rows.slice(0,5)).reduce((a,t)=>a+t.pnl,0),0);
+      notes.push(`On ${busy.length} days with more than five closes, the first five totalled ${money(part(false))}. Later closes totalled ${money(part(true))}.`);
+    }
+    const wins = rows.filter(t=>t.pnl>0), losses=rows.filter(t=>t.pnl<0);
+    const avg = (set:TradeRow[]) => money(Math.abs(set.reduce((sum,t)=>sum+t.pnl,0)/set.length));
+    if (wins.length>=3 && losses.length>=3) notes.push(`Average win ${avg(wins)} across ${wins.length} wins. Average loss ${avg(losses)} across ${losses.length} losses.`);
+    if (!notes.length) notes.push(`${recent.filter(d=>d.net>0).length} of ${recent.length} completed trading days finished in profit.`);
+  }
+  return <section className="rounded-2xl border border-amber-400/25 bg-[#0b1423] p-4 text-slate-100">
+    <div className="flex flex-wrap items-center justify-between gap-2">
+      <h3 className="font-black uppercase tracking-widest text-[#F6C945]">UST Insights</h3>
+      <span className="text-xs text-slate-400">Last {recent.length} trading days · {rows.length} closes</span>
+    </div>
+    {notes.length ? notes.slice(0,2).map(n=><p key={n} className="mt-2 text-sm leading-relaxed">{n}</p>) :
+      <p className="mt-2 text-sm text-slate-300">Insights appear after 10 closed trades across at least 3 completed trading days.</p>}
+    {notes.length>0 && <details className="mt-2 text-xs text-slate-400"><summary className="cursor-pointer">How this is calculated</summary>
+      <p className="mt-1">Up to 30 completed trading days in local time. Markets need 5 closes on at least 3 days. Partial closes count separately. These are historical totals.</p></details>}
+  </section>;
+}
+
+function DisciplineRuns({days,limit,score}: {days:UstDay[];limit:number;score:number}) {
+  const money=useJournalMoney();
+  const s=ustStreaks(days,limit);
+  const enabled=limit>0 && days.length>0;
+  const pct=(n:number)=>days.length ? Math.round(100*n/days.length)+"%" : "—";
+  return <section className="mb-4 rounded-2xl border border-slate-700 bg-[#0b1423] p-4 text-white">
+    <div className="flex flex-wrap items-center justify-between gap-2">
+      <h3 className="font-black uppercase tracking-wider text-[#F6C945]">Discipline & streaks</h3>
+      <span className={`text-sm font-bold ${score>=90?"text-emerald-300":score>=75?"text-yellow-300":score>=50?"text-orange-300":"text-rose-300"}`}>Today · {score}/100 · {disciplineLabel(score)}</span>
+    </div>
+    <div className="my-3 grid grid-cols-2 gap-2 sm:grid-cols-3">
+      {[["Current limit streak",enabled?s.run:"—"],["Best limit streak",enabled?s.best:"—"],["Within limit",enabled?pct(s.inside):"—"],
+        ["Winning days in a row",days.length?s.winRun:"—"],["Best winning streak",days.length?s.bestWins:"—"],["Profitable days",pct(s.green)]].map(([name,value],i)=>
+        <div key={name} className="rounded-xl bg-slate-950/50 p-3"><div className="text-xs text-slate-300">{name}</div>
+        <strong className={`text-xl ${i<3?"text-[#F6C945]":"text-white"}`}>{value}</strong></div>)}
+    </div>
+    <p className="text-xs leading-relaxed text-slate-300">{limit>0 ? `Using today’s ${money(limit)} loss limit across ${days.length} completed trading days. Hitting the limit at any close breaks the streak, even after recovery.` : "Set Daily Max Loss on the Dashboard to compare past trading days with your limit."} Days without trades are skipped.</p>
+    <details className="mt-2 text-xs text-slate-400"><summary className="cursor-pointer">About this score</summary><p className="mt-2">Today’s score estimates preparation, risk settings, account health and closed trading activity. Streaks use recorded net closes in local time. The journal cannot verify historical settings, floating losses or risk at entry.</p></details>
+  </section>;
+}
+
+type ResultPeriod = "Daily" | "Weekly" | "Monthly" | "Calendar";
+function sharePeriod(days: UstDay[], cash: TradeRow[], capital:number, key:string, mode:ResultPeriod) {
+  const from=new Date(key+"T00:00:00");
+  if (mode==="Weekly") from.setDate(from.getDate()-(from.getDay()+6)%7);
+  if (mode==="Monthly" || mode==="Calendar") from.setDate(1);
+  const until=new Date(from);
+  if (mode==="Monthly" || mode==="Calendar") until.setMonth(from.getMonth()+1);
+  else until.setDate(from.getDate()+(mode==="Weekly"?7:1));
+  const first=ymdLocal(from), end=ymdLocal(until);
+  const active=days.filter(d=>d.key>=first && d.key<end);
+  const opening=capital + days.reduce((v,d)=>d.key<first?v+d.net:v,0) +
+    cash.reduce((v,t)=>t.ts && t.ts<from.getTime() ? v+(t.kind==="deposit"?1:-1)*(t.amount||0):v,0);
+  const rows=active.flatMap(d=>d.rows);
+  const last=new Date(until);last.setDate(last.getDate()-1);
+  const date=(d:Date)=>d.toLocaleDateString("en-GB",{day:"numeric",month:"short",year:"numeric"});
+  const title=mode==="Daily"?date(from):mode==="Weekly"?date(from)+" – "+date(last):from.toLocaleDateString("en-GB",{month:"long",year:"numeric"});
+  return {mode,from,title,active,opening,net:active.reduce((n,d)=>n+d.net,0),count:rows.length,
+    wins:rows.filter(t=>t.pnl>0).length,losses:rows.filter(t=>t.pnl<0).length};
+}
+
+function paintPerformance(canvas: HTMLCanvasElement, report: ReturnType<typeof sharePeriod>, code:AccountCurrency, hide:boolean) {
+  const calendar=report.mode==="Calendar";
+  canvas.width=1080; canvas.height=1350;
+  const c=canvas.getContext("2d")!;
+  const gold="#f6ca60", white="#f7f9ff", dim="#a2b3cd", green="#63e4bc", red="#ff97a5";
+  const color=(n:number)=>n>0?green:n<0?red:white;
+  const money=new Intl.NumberFormat("en-US",{style:"currency",currency:code,currencyDisplay:"narrowSymbol",signDisplay:"exceptZero"});
+  const percent=hide && report.opening>0;
+  const format=(n:number)=> !hide ? money.format(n) : percent ?
+    (n/report.opening).toLocaleString("en-US",{style:"percent",signDisplay:"exceptZero",minimumFractionDigits:2,maximumFractionDigits:2}) :
+    n>0?"Profit":n<0?"Loss":"Flat";
+  const box=(x:number,y:number,w:number,h:number,fill:string,r=24)=>{
+    c.fillStyle=fill; c.beginPath(); c.roundRect(x,y,w,h,r); c.fill();
+  };
+  const text=(v:string,x:number,y:number,size:number,fill=white,width=940,align:CanvasTextAlign="center",weight=700)=>{
+    c.font=weight+" "+size+"px Arial, sans-serif"; c.textAlign=align;c.fillStyle=fill;c.fillText(v,x,y,width);
+  };
+  const bg=c.createLinearGradient(0,0,1080,1350);
+  bg.addColorStop(0,"#293039");bg.addColorStop(.32,"#0b172a");bg.addColorStop(1,"#060d1a");
+  c.fillStyle=bg;c.fillRect(0,0,1080,1350);
+  c.strokeStyle="#75613e"; c.lineWidth=2;c.beginPath();c.roundRect(24,24,1032,1302,38);c.stroke();
+  text("UST",70,105,52,gold,160,"left",900);
+  text(report.mode.toUpperCase()+"   /   PERFORMANCE",1010,100,26,dim,750,"right");
+  text(report.title,540,200,54);
+  text(format(report.net),540,334,112,color(report.net),930,"center",900);
+  text(!hide?"NET TRADING PNL  ·  "+code:percent?"NET PNL  /  OPENING BALANCE":"NET TRADING RESULT",540,390,25,dim);
+  const rate=(100*report.wins/Math.max(1,report.count)).toFixed(1)+"%";
+  [["TRADES",report.count],["WIN RATE",rate],["ACTIVE DAYS",report.active.length]].forEach(([label,value],i)=>{
+    const x=66+i*322;
+    box(x,435,304,140,"#17243a");text(String(label),x+152,482,23,dim);text(String(value),x+152,547,48,i===1?gold:white,280);
+  });
+  if (calendar) {
+    const offset=(report.from.getDay()+6)%7;
+    const length=new Date(report.from.getFullYear(),report.from.getMonth()+1,0).getDate();
+    const height=Math.floor(536/Math.ceil((length+offset)/7));
+    ["M","T","W","T","F","S","S"].forEach((v,i)=>text(v,132+136*i,646,26,dim));
+    for(let i=0;i<length;i++){
+      const index=i+offset,x=68+index%7*136,y=668+Math.floor(index/7)*height;
+      const day=report.active.find(d=>Number(d.key.slice(-2))===i+1);
+      box(x,y,128,height-8,!day||!day.net?"#142036":day.net>0?"#103d39":"#422236",14);
+      text(String(i+1),x+64,y+(day?32:height/2+5),26,day?white:dim);
+      if(day)text(format(day.net),x+64,y+height-22,23,color(day.net),118);
+    }
+  } else {
+    text("CLOSED TRADES",70,688,27,dim,450,"left");
+    let left=70;
+    const split:[string,number,string][]=[["Wins",report.wins,green],["Losses",report.losses,red],["Break-even",report.count-report.wins-report.losses,dim]];
+    for(const [,n,tone] of split){
+      const width=940*n/Math.max(1,report.count);
+      if(width)box(left,736,width,26,tone,3);
+      left+=width;
+    }
+    split.forEach(([name,n,tone],i)=>{
+      const y=872+i*125;
+      box(70,y-28,12,34,tone,5);text(name,110,y,36,white,620,"left");text(String(n),1005,y,46,tone,280,"right");
+    });
+  }
+  text("ULTIMATE SCALPER TOOL",70,1280,25,gold,520,"left");
+  text("Journal  /  Local dates",1010,1280,23,dim,410,"right",500);
+}
+
+function ShareResults({days,cash,capital,initialDate,initialMode="Daily"}:{
+  days:UstDay[];cash:TradeRow[];capital:number;initialDate:string;initialMode?:ResultPeriod;
+}) {
+  const {currencyCode}=useContext(JournalAccountContext);
+  const dialog=React.useRef<HTMLDialogElement>(null);
+  const canvas=React.useRef<HTMLCanvasElement>(null);
+  const [open,setOpen]=useState(false);
+  const [mode,setMode]=useState<ResultPeriod>(initialMode);
+  const [date,setDate]=useState(initialDate);
+  const [hide,setHide]=useState(true);
+  const [message,setMessage]=useState("");
+  const report=useMemo(()=>sharePeriod(days,cash,capital,date||initialDate,mode),[days,cash,capital,date,initialDate,mode]);
+  useEffect(()=>{
+    if(open && canvas.current && report.count && date)paintPerformance(canvas.current,report,currencyCode,hide);
+    setMessage("");
+  },[open,report,currencyCode,hide,date]);
+  async function save(native:boolean){
+    try {
+      const data=canvas.current!.toDataURL("image/png");
+      const name="UST-"+mode+"-"+ymdLocal(report.from)+".png";
+      if(native){
+        const raw=atob(data.split(",")[1]);
+        const file=new File([Uint8Array.from(raw,x=>x.charCodeAt(0))],name,{type:"image/png"});
+        if(navigator.canShare?.({files:[file]})){
+          await navigator.share({files:[file],title:"UST performance"});return;
+        }
+        setMessage("Sharing is unavailable here. Save the PNG and share it from your photos.");return;
+      }
+      const a=document.createElement("a");a.href=data;a.download=name;a.click();
+    } catch(e) {
+      if(!(e instanceof DOMException && e.name==="AbortError"))setMessage("Could not export. Try saving the PNG in your browser.");
+    }
+  }
+  return <>
+    <button type="button" className="rounded-xl border border-amber-400/40 bg-amber-400/10 px-3 py-2 text-sm font-bold text-[#F6C945]" onClick={()=>{
+      setMessage("");setHide(true);setMode(initialMode);setDate(initialDate);setOpen(true);dialog.current?.showModal();
+    }}>Share performance</button>
+    <dialog ref={dialog} aria-label="Share performance" onClose={()=>setOpen(false)}
+      className="m-auto max-h-[94dvh] w-[min(94vw,460px)] overflow-y-auto rounded-2xl border border-slate-700 bg-[#0b1423] p-4 text-slate-100 backdrop:bg-black/80">
+      {open && <>
+        <div className="mb-3 flex items-center justify-between"><strong>Performance preview</strong>
+          <button type="button" className="p-2 text-sm" onClick={()=>dialog.current?.close()}>Close</button></div>
+        <div className="grid grid-cols-2 gap-2">
+          <select aria-label="Period" className="min-w-0 rounded-lg bg-slate-800 p-2 text-sm" value={mode} onChange={e=>setMode(e.target.value as ResultPeriod)}>
+            {["Daily","Weekly","Monthly","Calendar"].map(m=><option key={m}>{m}</option>)}
+          </select>
+          <input aria-label="Date in period" type="date" value={date} onChange={e=>setDate(e.target.value)} className="min-w-0 rounded-lg bg-slate-800 p-2 text-sm [color-scheme:dark]" />
+        </div>
+        <label className="my-3 flex gap-2 text-sm"><input type="checkbox" checked={hide} onChange={e=>setHide(e.target.checked)} /> Hide money amounts</label>
+        {!!report.count && date ? <>
+          <canvas ref={canvas} className="mx-auto block h-auto max-h-[46dvh] max-w-full rounded-lg" aria-label={report.title+" performance preview"} />
+          <p className="my-3 text-xs text-slate-300">{hide ? report.opening>0 ? "Percentages use the journal balance at the start of this period. Cash flows during the period are excluded." : "Showing profit or loss only. No positive opening balance is available." : "Money amounts are visible."} Account details and balances are always hidden.</p>
+          <div className="flex gap-2">
+            <button type="button" className="flex-1 rounded-xl border border-slate-600 py-3 text-sm" onClick={()=>save(false)}>Save PNG</button>
+            <button type="button" className="flex-1 rounded-xl bg-[#F6C945] py-3 font-bold text-black" onClick={()=>save(true)}>Share</button>
+          </div>
+        </> : <p className="py-6 text-sm">Choose a period with closed trades.</p>}
+        <p role="status" className="mt-2 text-xs text-amber-300">{message}</p>
+      </>}
+    </dialog>
+  </>;
+}
+
+
 function computeDisciplineScore(input: {
   startBalance: number;
   equity: number;
@@ -1320,7 +1562,7 @@ function computeDisciplineScore(input: {
   if (!input.lockOnHit) score -= 10;
 
   // If max loss is set and pnl blew past it, big penalty
-  if (input.maxLoss > 0 && input.pnl < -Math.abs(input.maxLoss)) score -= 35;
+  if (input.maxLoss > 0 && input.pnl <= -Math.abs(input.maxLoss)) score -= 35;
   if (input.locked && input.pnl < 0) score -= 6; // got locked on a losing day
 
   // Over-risking (keep realistic)
@@ -1344,7 +1586,7 @@ function computeDisciplineScore(input: {
 
   // Trading behavior
   if (input.tradesCount === 0) score -= 18;
-  if (input.tradesCount > 10) score -= 10;
+
 
   // Clamp 0..100
   score = Math.max(0, Math.min(100, Math.round(score)));
@@ -1709,7 +1951,7 @@ function PageInner({ activeTab, setActiveTab }: {
 
         changed = true;
         const amt = Math.abs(Number(t.amount || t.pnl || 0));
-        const newKind = looksLikeWithdrawal ? "withdrawal" : "deposit";
+        const newKind: TradeRow["kind"] = looksLikeWithdrawal ? "withdrawal" : "deposit";
         return {
           ...t,
           kind: newKind,
@@ -2902,13 +3144,24 @@ function PageInner({ activeTab, setActiveTab }: {
     [sessionTrades],
   );
 
+  const historyDays = useMemo(() => ustDays(tradeRows), [tradeRows]);
+  const [localDate, setLocalDate] = useState(() => ymdLocal(new Date()));
+  useEffect(() => {
+    const refresh = () => setLocalDate(ymdLocal(new Date()));
+    const timer = window.setInterval(refresh, 30000);
+    window.addEventListener("focus", refresh);
+    return () => { window.clearInterval(timer); window.removeEventListener("focus", refresh); };
+  }, []);
+  const completedDays = useMemo(() => historyDays.filter(d => d.key < localDate), [historyDays, localDate]);
+  const currentDay = historyDays.find(d => d.key === localDate);
+  const cashHistory = useMemo(() => [...depositRows,...withdrawalRows], [depositRows,withdrawalRows]);
   const disciplineScore = useMemo(
     () =>
       computeDisciplineScore({
         startBalance,
         equity,
-        pnl: totalTradePnlAllTime,
-        tradesCount: tradeRows.length,
+        pnl: currentDay?.low ?? 0,
+        tradesCount: currentDay?.rows.length ?? 0,
         maxLoss,
         lockOnHit,
         locked,
@@ -2923,8 +3176,7 @@ function PageInner({ activeTab, setActiveTab }: {
     [
       startBalance,
       equity,
-      totalTradePnlAllTime,
-      tradeRows.length,
+      currentDay,
       maxLoss,
       lockOnHit,
       locked,
@@ -4967,6 +5219,9 @@ function PageInner({ activeTab, setActiveTab }: {
               />
             </div>
 
+            <div className="flex justify-end">
+              <ShareResults days={historyDays} cash={cashHistory} capital={startBalance} initialDate={historyDays[historyDays.length-1]?.key ?? localDate} />
+            </div>
             <div className="grid gap-4 xl:grid-cols-[1fr_390px]">
               <div className="space-y-4">
                 <div className="grid grid-cols-2 gap-2 md:gap-4 lg:grid-cols-4">
@@ -5009,17 +5264,13 @@ function PageInner({ activeTab, setActiveTab }: {
                     icon="pie"
                   />
                   <DashCard
-                    title="Discipline Score"
+                    title="Today’s Discipline"
                     value={`${disciplineScore}/100`}
-                    hint={
-                      currentRuleBadges.length
-                        ? `${currentRuleBadges.length} rules active`
-                        : "Checklist pending"
-                    }
+                    hint={disciplineLabel(disciplineScore)}
                     tone={
-                      disciplineScore >= 80
+                      disciplineScore >= 90
                         ? "positive"
-                        : disciplineScore >= 60
+                        : disciplineScore >= 50
                           ? "gold"
                           : "negative"
                     }
@@ -5028,6 +5279,7 @@ function PageInner({ activeTab, setActiveTab }: {
                     progress={disciplineScore}
                   />
                 </div>
+                <InsightStrip days={completedDays} />
 
                 <Card className="border-slate-800/80 bg-gradient-to-br from-[#0b1220] to-[#111827] text-slate-100 shadow-xl shadow-black/20">
                   <CardContent className="p-5">
@@ -5560,6 +5812,7 @@ function PageInner({ activeTab, setActiveTab }: {
 
         {/* ANALYTICS */}
         <TabsContent value="analytics">
+          <DisciplineRuns days={completedDays} limit={maxLoss} score={disciplineScore} />
           <AnalyticsPanel trades={tradeRows} />
         </TabsContent>
 
@@ -5584,7 +5837,7 @@ function PageInner({ activeTab, setActiveTab }: {
                     equity × risk%.
                   </p>
                   <div className="space-y-3">
-                    {MARKET_OPTIONS.filter((m) => m !== "Withdrawals" && m !== "Deposits").map(
+                    {MARKET_OPTIONS.map(
                       (mkt) => (
                         <MarketSizerRowDeriv
                           key={mkt}
@@ -5847,7 +6100,7 @@ function PageInner({ activeTab, setActiveTab }: {
 
         {/* CALENDAR */}
         <TabsContent value="calendar">
-          <OldCalendar startBalance={startBalance > 0 ? startBalance : 1000} trades={tradeRows} withdrawals={withdrawalRows} deposits={depositRows} />
+          <OldCalendar shareCapital={startBalance} startBalance={startBalance > 0 ? startBalance : 1000} trades={tradeRows} withdrawals={withdrawalRows} deposits={depositRows} />
         </TabsContent>
 
         {/* PLANNING */}
@@ -7199,7 +7452,6 @@ function MarketPicker({
         </Button>
       </PopoverTrigger>
       <PopoverContent
-        align="start"
         className="w-[--radix-popover-trigger-width] p-0 z-[80] bg-slate-950 border border-slate-800 text-slate-100 shadow-xl shadow-black/40"
       >
         <Command>
@@ -8985,17 +9237,21 @@ function GoalProgress({
    Pro Calendar (heatmap + monthly/weekly summaries + click day drill-down)
 ============================================================================ */
 function OldCalendar({
+  shareCapital,
   startBalance,
   trades,
   withdrawals,
   deposits,
 }: {
   startBalance: number;
-  trades: { ts?: number; pnl?: number; symbol?: string; notes?: string }[];
-  withdrawals: { ts?: number; amount?: number }[];
-  deposits: { ts?: number; amount?: number }[];
+  shareCapital: number;
+  trades: TradeRow[];
+  withdrawals: TradeRow[];
+  deposits: TradeRow[];
 }) {
   const { currencyCode } = useContext(JournalAccountContext);
+  const shareDays = useMemo(() => ustDays(trades), [trades]);
+  const shareCash = useMemo(() => [...deposits,...withdrawals], [deposits,withdrawals]);
   const mobileMagnitude = useMemo(() => new Intl.NumberFormat("en-US", {
     notation: "compact", maximumFractionDigits: 1,
   }), []);
@@ -9249,9 +9505,9 @@ function OldCalendar({
           </div>
         </div>
 
-        <p className="mt-4 text-xs text-slate-400 sm:hidden">
-          Swipe the calendar left or right to view each day clearly.
-        </p>
+        <div className="mt-3 flex justify-end">
+          <ShareResults days={shareDays} cash={shareCash} capital={shareCapital} initialDate={keyOf(viewDate)} initialMode="Calendar" />
+        </div>
 
         <div className="mt-5 grid gap-3 sm:grid-cols-2 xl:grid-cols-6">
           <CalendarMetric
