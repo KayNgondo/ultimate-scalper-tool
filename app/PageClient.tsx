@@ -453,6 +453,11 @@ function parseAmountFromText(text: string) {
 }
 
 function detectCashMovement(it: SheetItem): { kind: 'withdrawal' | 'deposit'; amount: number } | null {
+  if (it.deal_key) {
+    const kind = String(it.event_type).toLowerCase();
+    if (kind === 'deposit' || kind === 'withdrawal') return {kind, amount: Math.abs(Number(it.profit))};
+    return null;
+  }
   const text = [
     it.action,
     it.type,
@@ -601,7 +606,7 @@ function normalizeToTradeRows(items: SheetItem[]): TradeRow[] {
     const cash = detectCashMovement(it);
 
     if (cash) {
-      const extId = [
+      const extId = String(it.deal_key || "") || [
         'cash',
         cash.kind,
         it.deal_ticket || it.order_ticket || '',
@@ -630,8 +635,8 @@ function normalizeToTradeRows(items: SheetItem[]): TradeRow[] {
     const profit = Number(it.profit || 0);
     const commission = Number(it.commission || 0);
     const swap = Number(it.swap || 0);
-    const pnl = Number((profit - commission - swap).toFixed(2));
-    const extId = [
+    const pnl = Number((profit + commission + swap + Number(it.fee || 0) + Number(it.entry_cost || 0)).toFixed(2));
+    const extId = String(it.deal_key || "") || [
       it.deal_ticket || it.order_ticket || '',
       it.symbol || 'Unknown',
       it.timestamp || '',
@@ -914,7 +919,7 @@ function buildBattleExplorerTrades(
       const profit = Number(it.profit || 0);
       const commission = Number(it.commission || 0);
       const swap = Number(it.swap || 0);
-      const pnl = Number((profit - commission - swap).toFixed(2));
+      const pnl = Number((profit + commission + swap + Number(it.fee || 0) + Number(it.entry_cost || 0)).toFixed(2));
       const r = riskUnit > 0 ? Number((pnl / riskUnit).toFixed(2)) : 0;
       return {
         id: String(
@@ -948,7 +953,7 @@ function computeBattleStatsFromSheet(
   periodEnd?: string,
 ): BattleMarketRow {
   const scopedItems = filterSheetItemsByPeriod(items, periodStart, periodEnd);
-  const closed = normalizeToTradeRows(scopedItems).sort(
+  const closed = normalizeToTradeRows(scopedItems).filter(t=>t.kind==="trade").sort(
     (a, b) => (a.ts ?? 0) - (b.ts ?? 0),
   );
   const trades = closed.length;
@@ -1105,6 +1110,9 @@ function useSheetsImporter(addTradesBulk: (rows: TradeRow[]) => void) {
       const existing: TradeRow[] = existingRaw ? JSON.parse(existingRaw) : [];
       const existingKeys = new Set(existing.map(tradeUniqueKey));
       const seenKeys = new Set(seen);
+      const previous = new Map(existing.map(t=>[tradeUniqueKey(t),t] as const));
+      const revisions = rows.filter(t=>t.extId?.startsWith("mt5|") && previous.has(tradeUniqueKey(t)) &&
+        previous.get(tradeUniqueKey(t))?.pnl !== t.pnl);
 
       const freshRows: TradeRow[] = [];
       let blocked = 0;
@@ -1123,8 +1131,8 @@ function useSheetsImporter(addTradesBulk: (rows: TradeRow[]) => void) {
       const deduped = dedupeTrades(freshRows);
       blocked += deduped.removed;
 
-      if (deduped.unique.length) {
-        addTradesBulk(deduped.unique);
+      if (deduped.unique.length || revisions.length) {
+        addTradesBulk([...deduped.unique,...revisions]);
       }
 
       const nextSeen = [...seen, ...rows.map(tradeUniqueKey)];
@@ -3161,7 +3169,15 @@ function PageInner({ activeTab, setActiveTab }: {
         } catch {}
       }
 
-      return accepted.length ? [...accepted, ...prev] : prev;
+      const incoming = new Map(rows.filter(r=>r.extId?.startsWith("mt5|")).map(r=>[r.extId,r] as const));
+      let changed = false;
+      const refreshed = prev.map(t=>{
+        const r = incoming.get(t.extId);
+        if(!r || r.pnl===t.pnl) return t;
+        changed=true;
+        return {...t,pnl:r.pnl};
+      });
+      return accepted.length ? [...accepted, ...refreshed] : changed ? refreshed : prev;
     });
   }
 
