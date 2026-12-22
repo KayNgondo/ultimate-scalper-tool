@@ -8996,6 +8996,9 @@ function OldCalendar({
   deposits: { ts?: number; amount?: number }[];
 }) {
   const { currencyCode } = useContext(JournalAccountContext);
+  const mobilePnl = useMemo(() => new Intl.NumberFormat("en-US", {
+    notation: "compact", signDisplay: "exceptZero", maximumFractionDigits: 1,
+  }), []);
   const compactMoney = useMemo(() => new Intl.NumberFormat("en-US", {
     style: "currency",
     currency: currencyCode,
@@ -9291,21 +9294,21 @@ function OldCalendar({
       </div>
 
       {/* Mobile share-friendly calendar view */}
-      <div className="md:hidden rounded-3xl border border-[#D4AF37]/35 bg-[radial-gradient(circle_at_top_left,rgba(246,201,69,0.18),transparent_34%),linear-gradient(145deg,#07111f,#0b1220_55%,#111827)] p-4 shadow-[0_18px_55px_rgba(0,0,0,0.45)]">
-        <div className="mb-4 flex items-center justify-between gap-3">
+      <div className="md:hidden min-w-0 [container-type:inline-size] rounded-3xl border border-[#D4AF37]/35 bg-[radial-gradient(circle_at_top_left,rgba(246,201,69,0.18),transparent_34%),linear-gradient(145deg,#07111f,#0b1220_55%,#111827)] px-2 py-4 shadow-[0_18px_55px_rgba(0,0,0,0.45)]">
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-2 px-1">
           <div>
             <p className="text-[10px] font-black uppercase tracking-[0.28em] text-[#F6C945]">
               UST Calendar
             </p>
-            <h3 className="text-2xl font-black text-white">{monthLabel}</h3>
+            <h3 className="text-xl font-black text-white">{monthLabel}</h3>
           </div>
           <div
-            className={`rounded-2xl border px-3 py-2 text-right ${calendarStats.monthlyPnl >= 0 ? "border-emerald-400/40 bg-emerald-500/10 text-emerald-300" : "border-rose-400/40 bg-rose-500/10 text-rose-300"}`}
+            className={`grow rounded-2xl border px-2 py-2 text-right ${calendarStats.monthlyPnl >= 0 ? "border-emerald-400/40 bg-emerald-500/10 text-emerald-300" : "border-rose-400/40 bg-rose-500/10 text-rose-300"}`}
           >
             <div className="text-[10px] font-bold uppercase tracking-wider opacity-80">
               Month PnL
             </div>
-            <div className="break-all text-base font-black tabular-nums">
+            <div className="whitespace-nowrap text-base font-black tabular-nums">
               {calendarStats.monthlyPnl >= 0 ? "+" : ""}
               {journalMoney(Number(calendarStats.monthlyPnl.toFixed(2)))}
             </div>
@@ -9313,7 +9316,7 @@ function OldCalendar({
         </div>
 
         <div className="grid grid-cols-3 gap-2">
-          <div className="rounded-2xl border border-slate-700 bg-slate-950/40 p-3 text-center">
+          <div className="rounded-2xl border border-slate-700 bg-slate-950/40 px-1 py-2 text-center">
             <div className="text-[10px] font-bold uppercase text-slate-400">
               Trades
             </div>
@@ -9321,7 +9324,7 @@ function OldCalendar({
               {calendarStats.monthlyTrades}
             </div>
           </div>
-          <div className="rounded-2xl border border-slate-700 bg-slate-950/40 p-3 text-center">
+          <div className="rounded-2xl border border-slate-700 bg-slate-950/40 px-1 py-2 text-center">
             <div className="text-[10px] font-bold uppercase text-slate-400">
               Win Rate
             </div>
@@ -9329,7 +9332,7 @@ function OldCalendar({
               {calendarStats.monthlyWinRate.toFixed(0)}%
             </div>
           </div>
-          <div className="rounded-2xl border border-slate-700 bg-slate-950/40 p-3 text-center">
+          <div className="rounded-2xl border border-slate-700 bg-slate-950/40 px-1 py-2 text-center">
             <div className="text-[10px] font-bold uppercase text-slate-400">
               Active Days
             </div>
@@ -9339,13 +9342,36 @@ function OldCalendar({
           </div>
         </div>
 
-        <div className="mt-4 grid grid-cols-7 gap-1.5 text-center text-[10px] font-black uppercase text-slate-400">
+        <div className="mt-3 flex min-h-[60px] flex-wrap items-center justify-between gap-x-2 rounded-xl border border-slate-700 bg-slate-950/50 px-3 py-2" aria-live="polite">
+          {selectedKey && mobileDays.some(d => keyOf(d) === selectedKey) ? (
+            <>
+              <div>
+                <div className="text-sm font-bold text-white">
+                  {new Date(selectedKey + "T00:00:00").toLocaleDateString("en-GB", { weekday: "short", day: "numeric", month: "short" })}
+                </div>
+                <div className="text-xs text-slate-400">{selectedDay?.trades ?? 0} {selectedDay?.trades === 1 ? "trade" : "trades"}</div>
+              </div>
+              <strong className={`whitespace-nowrap text-lg tabular-nums ${pnlTone(selectedDay?.pnl ?? 0)}`}>
+                {signedMoney(selectedDay?.pnl ?? 0)}
+              </strong>
+              {selectedDay && selectedDay.deposits > 0 && <div className="w-full text-xs text-slate-300">Deposits {journalMoney(selectedDay.deposits)}</div>}
+              {selectedDay && selectedDay.withdrawals > 0 && <div className="w-full text-xs text-slate-300">Withdrawals {journalMoney(selectedDay.withdrawals)}</div>}
+            </>
+          ) : (
+            <>
+              <span className="text-sm font-bold text-white">Daily PnL · {currencyCode}</span>
+              <span className="text-xs text-slate-300">Tap a day for exact amounts</span>
+            </>
+          )}
+        </div>
+
+        <div className="mt-3 grid grid-cols-7 gap-1 text-center text-[10px] font-black uppercase text-slate-400">
           {["M", "T", "W", "T", "F", "S", "S"].map((d, idx) => (
             <div key={`${d}-${idx}`}>{d}</div>
           ))}
         </div>
 
-        <div className="mt-2 grid grid-cols-7 gap-1.5">
+        <div className="mt-2 grid grid-cols-7 gap-1">
           {mobileDays.map((d, i) => {
             const k = keyOf(d);
             const inMonth = d.getMonth() === viewMonth;
@@ -9354,7 +9380,12 @@ function OldCalendar({
             const dayPnl = day?.pnl || 0;
             const hasActivity =
               !!day && (day.trades > 0 || day.withdrawals > 0 || day.deposits > 0);
-            const compactPnl = compactMoney.format(dayPnl);
+            const magnitude = Math.abs(dayPnl);
+            const compactPnl = magnitude > 0 && magnitude < 1
+              ? (dayPnl < 0 ? "-<1" : "+<1")
+              : mobilePnl.format(magnitude < 1000
+                ? Math.sign(dayPnl) * Math.round(magnitude)
+                : Number(dayPnl.toPrecision(2)));
             const cellTone = !hasActivity
               ? "border-slate-800 bg-slate-950/35 text-slate-400"
               : dayPnl >= 0
@@ -9365,29 +9396,26 @@ function OldCalendar({
                 type="button"
                 key={i}
                 onClick={() => setSelectedKey(k)}
-                className={`relative min-w-0 min-h-[64px] rounded-xl border p-1.5 text-left transition ${cellTone} ${inMonth ? "opacity-100" : "opacity-25"} ${isToday ? "ring-1 ring-[#F6C945]" : ""} ${selectedKey === k ? "ring-2 ring-[#F6C945]" : ""}`}
+                aria-pressed={selectedKey === k}
+                aria-label={`${d.toDateString()}, ${signedMoney(dayPnl)}, ${day?.trades ?? 0} trades`}
+                className={`flex min-w-0 min-h-[64px] flex-col items-center rounded-lg border px-0 py-1.5 ${cellTone} ${inMonth ? "opacity-100" : "opacity-40"} ${isToday ? "ring-1 ring-[#F6C945]" : ""} ${selectedKey === k ? "ring-2 ring-[#F6C945]" : ""}`}
               >
-                <div className="flex items-center justify-between">
-                  <span className="text-xs font-black">{d.getDate()}</span>
-                  {hasActivity ? (
-                    <span
-                      className={`h-1.5 w-1.5 rounded-full ${dayPnl >= 0 ? "bg-emerald-300" : "bg-rose-300"}`}
-                    />
-                  ) : null}
-                </div>
-                {hasActivity ? (
-                  <div className="mt-2">
-                    <div
-                      title={signedMoney(dayPnl)}
-                      className={`break-all text-[10px] font-black tabular-nums leading-tight tracking-tight ${dayPnl >= 0 ? "text-emerald-300" : "text-rose-300"}`}
-                    >
+                <span className="text-xs font-bold">{d.getDate()}</span>
+                {hasActivity && (
+                  <>
+                    <span title={signedMoney(dayPnl)}
+                      className={`mt-1 whitespace-nowrap font-bold tabular-nums leading-tight tracking-tight ${pnlTone(dayPnl)}`}
+                      style={{ fontSize: compactPnl.length > 4 ? "min(13px, 3.45cqi)" : "min(14px, 4cqi)" }}>
                       {compactPnl}
-                    </div>
-                    <div className="mt-1 text-[9px] font-bold leading-none text-slate-300">
-                      {day?.trades || 0} trades
-                    </div>
-                  </div>
-                ) : null}
+                    </span>
+                    <span className="mt-1 flex items-center gap-0.5 text-[10px] leading-none text-slate-300">
+                      <svg aria-hidden="true" width="10" height="10" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.4">
+                        <path d="M1 3.5h9L8 1M11 8.5H2L4 11" />
+                      </svg>
+                      {day?.trades ?? 0}
+                    </span>
+                  </>
+                )}
               </button>
             );
           })}
@@ -9402,21 +9430,21 @@ function OldCalendar({
               Powered by UST
             </span>
           </div>
-          <div className="grid grid-cols-2 gap-2">
-            <div className="rounded-xl bg-emerald-500/10 p-3">
+          <div className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,135px),1fr))] gap-2">
+            <div className="rounded-xl bg-emerald-500/10 p-2">
               <div className="text-[10px] uppercase text-emerald-200/80">
                 Best Day
               </div>
-              <div className="text-base font-black text-emerald-300">
-                +{journalMoney(Number(calendarStats.bestDay.toFixed(2)))}
+              <div className="whitespace-nowrap text-sm font-black text-emerald-300">
+                {signedMoney(calendarStats.bestDay)}
               </div>
             </div>
-            <div className="rounded-xl bg-rose-500/10 p-3">
+            <div className="rounded-xl bg-rose-500/10 p-2">
               <div className="text-[10px] uppercase text-rose-200/80">
                 Worst Day
               </div>
-              <div className="text-base font-black text-rose-300">
-                {journalMoney(Number(calendarStats.worstDay.toFixed(2)))}
+              <div className="whitespace-nowrap text-sm font-black text-rose-300">
+                {signedMoney(calendarStats.worstDay)}
               </div>
             </div>
           </div>
